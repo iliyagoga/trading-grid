@@ -1,0 +1,7 @@
+services:
+  backtest:
+    build: .
+    volumes:
+      - ./data:/app/data
+      - ./results:/app/results
+      - ./configs:/app/configs

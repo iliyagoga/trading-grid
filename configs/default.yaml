@@ -1,0 +1,26 @@
+data:
+  instrument: BTC-USDT-SWAP
+  timeframe: 5m
+  execution_timeframe: 1m
+  start_date: "2025-01-01"
+  end_date: "2025-02-01"
+  cache_dir: data
+  results_dir: results
+
+trading:
+  initial_capital: 1000
+  leverage: 1
+  order_notional: 25
+
+grid:
+  lookback_candles: 288
+  grid_count: 10
+  cooldown_candles: 12
+
+backtest:
+  maker_fee: 0.0002
+  taker_fee: 0.0005
+  slippage_pct: 0.02
+  funding_enabled: true
+  funding_missing_policy: zero_with_warning
+  execution_models: [high_first, low_first, conservative]
