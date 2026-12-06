@@ -27,13 +27,14 @@ def compare_channels(candles: pd.DataFrame, cfg: dict, output_csv: str | Path | 
         for mode, decay, allowed in product(modes, decays, violations):
             versions, _ = build_channel_state(frame, pivots, 3, 3,
                                               allowed, ch["equal_pivot_atr_tolerance"], ch["max_lookback_bars"], zz["atr_period"],
-                                              mode, decay, 2, 2)
+                                              mode, decay, 2, 2, ch["zone_mode"], ch["zone_atr_multiplier"],
+                                              ch["residual_metric"], ch["residual_scale"], ch["touch_mode"], ch["breakout_atr_tolerance"])
             samples = []
             for version in versions:
                 if version.state != "CONFIRMED" or version.formed_index + 1 + horizon > len(frame):
                     continue
                 metric = evaluate_forecast(frame, version, version.formed_index + 1, [horizon], zz["atr_period"],
-                                           ch["touch_atr_tolerance"], ch["breakout_atr_tolerance"], atr).iloc[0]
+                                           ch["touch_atr_tolerance"], ch["breakout_atr_tolerance"], atr, ch["touch_mode"]).iloc[0]
                 if metric["complete"]:
                     samples.append(metric)
             sample = pd.DataFrame(samples)

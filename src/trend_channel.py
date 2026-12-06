@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 import pandas as pd
+from .regression_zones import geometry, interaction, residual_width, zone_half_width, ZONE_MODES, RESIDUAL_METRICS, TOUCH_MODES
 
 
 @dataclass(frozen=True)
@@ -39,15 +40,35 @@ class ChannelVersion:
     regression_mode: str
     weight_decay: float
     crossing_index: float | None
+    upper_zone_half_width: float = 0.0
+    lower_zone_half_width: float = 0.0
+    zone_mode: str = "ATR"
+    zone_atr_multiplier: float = 0.0
+    residual_metric: str = "MEDIAN_ABS"
+    residual_scale: float = 1.0
+    zone_atr_at_formation: float | None = None
+    upper_pivots_inside_pct: float | None = None
+    lower_pivots_inside_pct: float | None = None
+    pivots_outside_zones: int = 0
+    mean_zone_width_atr: float | None = None
+    observed_zone_metrics: dict | None = None
 
     def as_record(self) -> dict:
         record = asdict(self)
         record.update(slope_high=self.k_high, intercept_high=self.b_high,
-                      slope_low=self.k_low, intercept_low=self.b_low)
+                      slope_low=self.k_low, intercept_low=self.b_low,
+                      upper_mid={"slope": self.k_high, "intercept": self.b_high},
+                      lower_mid={"slope": self.k_low, "intercept": self.b_low},
+                      upper_inner={"slope": self.k_high, "intercept": self.b_high - self.upper_zone_half_width},
+                      upper_outer={"slope": self.k_high, "intercept": self.b_high + self.upper_zone_half_width},
+                      lower_inner={"slope": self.k_low, "intercept": self.b_low + self.lower_zone_half_width},
+                      lower_outer={"slope": self.k_low, "intercept": self.b_low - self.lower_zone_half_width},
+                      upper_zone_width=2 * self.upper_zone_half_width,
+                      lower_zone_width=2 * self.lower_zone_half_width)
         return record
 
 
-HISTORY_COLUMNS = ["timestamp", "index", "version_id", "channel_id", "direction", "state", "structure_start_index", "valid", "upper", "lower", "k_high", "b_high", "r2_high", "weighted_r2_high", "rmse_high", "high_pivots_count", "k_low", "b_low", "r2_low", "weighted_r2_low", "rmse_low", "low_pivots_count"]
+HISTORY_COLUMNS = ["timestamp", "index", "version_id", "channel_id", "direction", "state", "structure_start_index", "valid", "upper", "lower", "k_high", "b_high", "r2_high", "weighted_r2_high", "rmse_high", "high_pivots_count", "k_low", "b_low", "r2_low", "weighted_r2_low", "rmse_low", "low_pivots_count", "upper_inner", "upper_outer", "lower_inner", "lower_outer", "upper_zone_state", "lower_zone_state", "upper_zone_touch", "lower_zone_touch", "upper_zone_breakout", "lower_zone_breakout"]
 
 
 def _atr(candles: pd.DataFrame, period: int) -> np.ndarray:
@@ -151,7 +172,7 @@ def _structure_suffix(confirmed: list[dict], direction: str, current_index: int,
 
 
 def crossing_index(version: ChannelVersion) -> float | None:
-    gap = (version.k_high - version.k_low) * version.formed_index + version.b_high - version.b_low
+    gap = (version.k_high - version.k_low) * version.formed_index + version.b_high - version.b_low - version.upper_zone_half_width - version.lower_zone_half_width
     slope_gap = version.k_high - version.k_low
     if gap <= 0:
         return float(version.formed_index)
@@ -164,12 +185,18 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
                         max_structure_violations: int = 1, equal_pivot_atr_tolerance: float = 0.2,
                         max_lookback_bars: int | None = None, atr_period: int = 14,
                         regression_mode: str = "OLS", weight_decay: float = 1.0,
-                        forming_min_high_pivots: int = 2, forming_min_low_pivots: int = 2) -> tuple[list[ChannelVersion], pd.DataFrame]:
+                        forming_min_high_pivots: int = 2, forming_min_low_pivots: int = 2,
+                        zone_mode: str = "HYBRID", zone_atr_multiplier: float = 0.25,
+                        residual_metric: str = "MEDIAN_ABS", residual_scale: float = 1.0,
+                        touch_mode: str = "wick_touch", breakout_atr_tolerance: float = 0.2) -> tuple[list[ChannelVersion], pd.DataFrame]:
     if min_high_pivots < 3 or min_low_pivots < 3 or forming_min_high_pivots < 2 or forming_min_low_pivots < 2 or forming_min_high_pivots > min_high_pivots or forming_min_low_pivots > min_low_pivots:
         raise ValueError("invalid forming/confirmed pivot counts")
     if max_structure_violations < 0 or (max_lookback_bars is not None and max_lookback_bars < 1) or regression_mode not in ("OLS", "WLS") or not 0 < weight_decay <= 1:
         raise ValueError("invalid channel settings")
+    if zone_mode not in ZONE_MODES or residual_metric not in RESIDUAL_METRICS or touch_mode not in TOUCH_MODES or any(not np.isfinite(x) or x < 0 for x in (zone_atr_multiplier, residual_scale, breakout_atr_tolerance)):
+        raise ValueError("invalid zone settings")
     ordered = candles.sort_values("timestamp").reset_index(drop=True)
+    atr_values = _atr(ordered, atr_period)
     times = pd.to_datetime(ordered.timestamp, utc=True)
     events = classify_pivots(ordered, pivots, atr_period, equal_pivot_atr_tolerance).to_dict("records")
     confirmed: list[dict] = []
@@ -217,7 +244,12 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
                 continue
             high_fit = fit_regression(highs, regression_mode, weight_decay)
             low_fit = fit_regression(lows, regression_mode, weight_decay)
-            if high_fit["slope"] * i + high_fit["intercept"] <= low_fit["slope"] * i + low_fit["intercept"]:
+            atr_now = float(atr_values[i])
+            upper_half = zone_half_width(zone_mode, atr_now, zone_atr_multiplier,
+                                         residual_width(highs, high_fit["slope"], high_fit["intercept"], residual_metric), residual_scale)
+            lower_half = zone_half_width(zone_mode, atr_now, zone_atr_multiplier,
+                                         residual_width(lows, low_fit["slope"], low_fit["intercept"], residual_metric), residual_scale)
+            if high_fit["slope"] * i + high_fit["intercept"] - upper_half <= low_fit["slope"] * i + low_fit["intercept"] + lower_half:
                 active_channel_id = None
                 continue
             if active_channel_id is None:
@@ -225,12 +257,19 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
                 active_channel_id = channel_sequence
             state = "CONFIRMED" if len(highs) >= min_high_pivots and len(lows) >= min_low_pivots else "FORMING"
             start_index = min(p["index"] for p in selected)
+            high_inside = sum(abs(p["price"] - (high_fit["slope"] * p["index"] + high_fit["intercept"])) <= upper_half for p in highs)
+            low_inside = sum(abs(p["price"] - (low_fit["slope"] * p["index"] + low_fit["intercept"])) <= lower_half for p in lows)
+            width_atr = (upper_half + lower_half) / atr_now if np.isfinite(atr_now) and atr_now > 0 else None
             version = ChannelVersion(len(versions) + 1, active_channel_id, i, timestamp.isoformat(), len(ordered), direction, state,
                                      start_index, times.iloc[start_index].isoformat(), violations, highs.copy(), lows.copy(),
                                      high_fit["weights"], low_fit["weights"],
                                      high_fit["slope"], high_fit["intercept"], high_fit["r2"], high_fit["weighted_r2"], high_fit["rmse"], len(highs),
                                      low_fit["slope"], low_fit["intercept"], low_fit["r2"], low_fit["weighted_r2"], low_fit["rmse"], len(lows),
-                                     regression_mode, weight_decay, None)
+                                     regression_mode, weight_decay, None, upper_half, lower_half, zone_mode,
+                                     zone_atr_multiplier, residual_metric, residual_scale,
+                                     atr_now if np.isfinite(atr_now) else None,
+                                     100 * high_inside / len(highs), 100 * low_inside / len(lows),
+                                     len(highs) + len(lows) - high_inside - low_inside, width_atr)
             active = replace(version, crossing_index=crossing_index(version))
             versions.append(active)
         if active is None:
@@ -241,14 +280,42 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
             continue
         upper = active.k_high * i + active.b_high
         lower = active.k_low * i + active.b_low
+        bounds = geometry(active, i)
+        atr_now = float(atr_values[i])
+        tolerance = breakout_atr_tolerance * atr_now if np.isfinite(atr_now) else 0.0
+        event = interaction(ordered.iloc[i], bounds, touch_mode, tolerance)
         rows.append({"timestamp": timestamp, "index": i, "version_id": active.version_id, "channel_id": active.channel_id,
                      "direction": active.direction, "state": active.state, "structure_start_index": active.structure_start_index,
                      "valid": True, "upper": upper, "lower": lower,
                      "k_high": active.k_high, "b_high": active.b_high, "r2_high": active.r2_high,
                      "weighted_r2_high": active.weighted_r2_high, "rmse_high": active.rmse_high, "high_pivots_count": active.high_pivots_count,
                      "k_low": active.k_low, "b_low": active.b_low, "r2_low": active.r2_low,
-                     "weighted_r2_low": active.weighted_r2_low, "rmse_low": active.rmse_low, "low_pivots_count": active.low_pivots_count})
-    return versions, pd.DataFrame(rows, columns=HISTORY_COLUMNS)
+                     "weighted_r2_low": active.weighted_r2_low, "rmse_low": active.rmse_low, "low_pivots_count": active.low_pivots_count,
+                     "upper_inner": bounds["upper_inner"], "upper_outer": bounds["upper_outer"],
+                     "lower_inner": bounds["lower_inner"], "lower_outer": bounds["lower_outer"],
+                     "upper_zone_state": event["upper_state"], "lower_zone_state": event["lower_state"],
+                     "upper_zone_touch": event["upper_touch"], "lower_zone_touch": event["lower_touch"],
+                     "upper_zone_breakout": event["upper_breakout"], "lower_zone_breakout": event["lower_breakout"]})
+    history = pd.DataFrame(rows, columns=HISTORY_COLUMNS)
+    enriched = []
+    for version in versions:
+        period = history.iloc[version.formed_index:version.active_until_index]
+        count = len(period)
+        upper_flags = period.upper_zone_touch.eq(True)
+        lower_flags = period.lower_zone_touch.eq(True)
+        upper_touch = int(upper_flags.sum())
+        lower_touch = int(lower_flags.sum())
+        upper_events = int((upper_flags & ~upper_flags.shift(fill_value=False)).sum())
+        lower_events = int((lower_flags & ~lower_flags.shift(fill_value=False)).sum())
+        upper_breakout = int(period.upper_zone_breakout.eq(True).sum())
+        lower_breakout = int(period.lower_zone_breakout.eq(True).sum())
+        enriched.append(replace(version, observed_zone_metrics={
+            "observed_candles": count,
+            "zone_interaction_pct": 100 * int((upper_flags | lower_flags).sum()) / count if count else None,
+            "upper_touch_candles": upper_touch, "lower_touch_candles": lower_touch,
+            "upper_touch_events": upper_events, "lower_touch_events": lower_events,
+            "upper_breakout_candles": upper_breakout, "lower_breakout_candles": lower_breakout}))
+    return enriched, history
 
 
 def summarize_channels(versions: list[ChannelVersion], candle_count: int) -> list[dict]:
@@ -275,7 +342,7 @@ def summarize_channels(versions: list[ChannelVersion], candle_count: int) -> lis
 def build_channel(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pivots: int = 3, min_low_pivots: int = 3,
                   max_structure_violations: int = 1, equal_pivot_atr_tolerance: float = 0.2,
                   max_lookback_bars: int | None = None, atr_period: int = 14, regression_mode: str = "OLS", weight_decay: float = 1.0,
-                  forming_min_high_pivots: int = 2, forming_min_low_pivots: int = 2) -> pd.DataFrame:
+                  forming_min_high_pivots: int = 2, forming_min_low_pivots: int = 2, **zone_settings) -> pd.DataFrame:
     return build_channel_state(candles, pivots, min_high_pivots, min_low_pivots, max_structure_violations,
                                equal_pivot_atr_tolerance, max_lookback_bars, atr_period, regression_mode, weight_decay,
-                               forming_min_high_pivots, forming_min_low_pivots)[1]
+                               forming_min_high_pivots, forming_min_low_pivots, **zone_settings)[1]

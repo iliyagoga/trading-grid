@@ -19,6 +19,7 @@ from .market_data import load_or_fetch, report_gaps
 from .zigzag import calculate_zigzag
 from .trend_channel import build_channel_state, classify_pivots, summarize_channels
 from .channel_evaluation import evaluate_forecast, DEFAULT_HORIZONS
+from .regression_zones import ZONE_MODES, RESIDUAL_METRICS, TOUCH_MODES
 
 TIMEFRAMES = ("1m", "5m", "15m", "1H", "4H", "1D")
 
@@ -74,7 +75,22 @@ def validate_chart_config(cfg: dict) -> dict:
         channel["regression_mode"] = str(channel.get("regression_mode", "WLS")).upper()
         if channel["regression_mode"] not in ("OLS", "WLS"):
             raise ValueError("regression_mode")
-        for key, default in (("weight_decay", 0.9), ("touch_atr_tolerance", 0.25), ("breakout_atr_tolerance", 0.5)):
+        channel["zone_mode"] = str(channel.get("zone_mode", "HYBRID")).upper()
+        channel["residual_metric"] = str(channel.get("residual_metric", "MEDIAN_ABS")).upper()
+        channel["touch_mode"] = str(channel.get("touch_mode", "wick_touch"))
+        if channel["zone_mode"] not in ZONE_MODES or channel["residual_metric"] not in RESIDUAL_METRICS or channel["touch_mode"] not in TOUCH_MODES:
+            raise ValueError("zone_mode, residual_metric or touch_mode")
+        for key in ("show_zone_mid", "show_zone_inner", "show_zone_outer", "show_zone_fill", "show_zone_width_labels"):
+            raw = channel.get(key, True)
+            if isinstance(raw, str):
+                if raw.lower() not in ("true", "false", "on", "off", "1", "0"):
+                    raise ValueError(key)
+                raw = raw.lower() in ("true", "on", "1")
+            if not isinstance(raw, bool):
+                raise ValueError(key)
+            channel[key] = raw
+        for key, default in (("weight_decay", 0.9), ("touch_atr_tolerance", 0.25), ("breakout_atr_tolerance", 0.2),
+                             ("zone_atr_multiplier", 0.25), ("residual_scale", 1.0)):
             value = float(channel.get(key, default))
             if not math.isfinite(value) or value < 0 or (key == "weight_decay" and not 0 < value <= 1):
                 raise ValueError(key)
@@ -145,7 +161,9 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     pivots = calculate_zigzag(frame.iloc[:build_candles], zz["deviation"], zz["min_bars_between_pivots"], zz["deviation_mode"], zz["atr_period"], zz["depth"])
     versions, history = build_channel_state(frame, pivots, ch["confirmed_min_high_pivots"], ch["confirmed_min_low_pivots"],
                                             ch["max_structure_violations"], ch["equal_pivot_atr_tolerance"], ch["max_lookback_bars"], zz["atr_period"],
-                                            ch["regression_mode"], ch["weight_decay"], ch["forming_min_high_pivots"], ch["forming_min_low_pivots"])
+                                            ch["regression_mode"], ch["weight_decay"], ch["forming_min_high_pivots"], ch["forming_min_low_pivots"],
+                                            ch["zone_mode"], ch["zone_atr_multiplier"], ch["residual_metric"], ch["residual_scale"],
+                                            ch["touch_mode"], ch["breakout_atr_tolerance"])
     classified = classify_pivots(candles, pivots, zz["atr_period"], ch["equal_pivot_atr_tolerance"])
     fingerprint = hashlib.sha256(json.dumps({"zigzag": zz, "channel": {k: v for k, v in ch.items() if k != "build_period_candles"}}, sort_keys=True).encode()).hexdigest()[:10]
     label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_{ch['regression_mode']}_{ch['view_mode']}_{fingerprint}"
@@ -164,7 +182,7 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     channels_path.write_text(json.dumps(channels, indent=2, ensure_ascii=False), encoding="utf-8")
     frozen = next((v for v in reversed(versions) if v.formed_index < build_candles and v.active_until_index >= build_candles), None)
     evaluation = evaluate_forecast(frame, frozen, build_candles, ch["evaluation_horizons"], zz["atr_period"],
-                                   ch["touch_atr_tolerance"], ch["breakout_atr_tolerance"])
+                                   ch["touch_atr_tolerance"], ch["breakout_atr_tolerance"], touch_mode=ch["touch_mode"])
     evaluation_path = out / "forecast_evaluation.csv"
     evaluation.to_csv(evaluation_path, index=False)
     fig, ax = plt.subplots(figsize=(16, 7))
@@ -193,14 +211,28 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
             return
         upper = version.k_high * x + version.b_high
         lower = version.k_low * x + version.b_low
-        valid = upper >= lower - 1e-10
+        upper_inner = upper - version.upper_zone_half_width
+        upper_outer = upper + version.upper_zone_half_width
+        lower_inner = lower + version.lower_zone_half_width
+        lower_outer = lower - version.lower_zone_half_width
+        valid = upper_inner >= lower_inner - 1e-10
         upper = np.where(valid, upper, np.nan)
         lower = np.where(valid, lower, np.nan)
-        plotted_upper.append(upper)
-        plotted_lower.append(lower)
-        ax.plot(x, upper, color="#9a2cbb", linewidth=1.8, linestyle=style, alpha=alpha, label=f"Upper {label}" if label else None)
-        ax.plot(x, lower, color="#1865ba", linewidth=1.8, linestyle=style, alpha=alpha, label=f"Lower {label}" if label else None)
-        ax.fill_between(x, lower, upper, where=valid, color="#748de1", alpha=0.09 if style != "-" else 0.14)
+        plotted_upper.append(np.where(valid, upper_outer, np.nan))
+        plotted_lower.append(np.where(valid, lower_outer, np.nan))
+        if ch["show_zone_mid"]:
+            ax.plot(x, upper, color="#9a2cbb", linewidth=1.6, linestyle=style, alpha=alpha, label=f"Upper mid {label}" if label else None)
+            ax.plot(x, lower, color="#1865ba", linewidth=1.6, linestyle=style, alpha=alpha, label=f"Lower mid {label}" if label else None)
+        if ch["show_zone_inner"]:
+            ax.plot(x, np.where(valid, upper_inner, np.nan), color="#9a2cbb", linewidth=0.9, linestyle=style, alpha=alpha * .75)
+            ax.plot(x, np.where(valid, lower_inner, np.nan), color="#1865ba", linewidth=0.9, linestyle=style, alpha=alpha * .75)
+        if ch["show_zone_outer"]:
+            ax.plot(x, np.where(valid, upper_outer, np.nan), color="#9a2cbb", linewidth=0.9, linestyle=style, alpha=alpha * .75)
+            ax.plot(x, np.where(valid, lower_outer, np.nan), color="#1865ba", linewidth=0.9, linestyle=style, alpha=alpha * .75)
+        if ch["show_zone_fill"]:
+            ax.fill_between(x, lower_outer, lower_inner, where=valid, color="#1865ba", alpha=0.12)
+            ax.fill_between(x, upper_inner, upper_outer, where=valid, color="#9a2cbb", alpha=0.12)
+            ax.fill_between(x, lower_inner, upper_inner, where=valid, color="#748de1", alpha=0.04)
 
     for j, version in enumerate(shown_versions):
         if ch["view_mode"] == "HISTORICAL":
@@ -231,6 +263,9 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
         quality_low = f"{version.r2_low:.3f}" if version.r2_low is not None else "n/a"
         ax.text(0.45, 0.98, f"{version.direction} · {version.state} · {version.regression_mode}\nHIGH n={version.high_pivots_count}, R²={quality_high} · LOW n={version.low_pivots_count}, R²={quality_low}",
                 transform=ax.transAxes, va="top", bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
+        if ch["show_zone_width_labels"]:
+            ax.text(0.45, 0.91, f"{version.zone_mode} zones · upper ±{version.upper_zone_half_width:.4g} · lower ±{version.lower_zone_half_width:.4g}",
+                    transform=ax.transAxes, va="top", bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
     if build_candles < len(frame):
         ax.axvline(build_candles - 0.5, color="#777777", linestyle=":", linewidth=1.2, label="Build period end")
     ticks = np.unique(np.linspace(0, len(frame) - 1, min(9, len(frame)), dtype=int))
@@ -260,6 +295,9 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                "deviation_mode": zz["deviation_mode"], "deviation": zz["deviation"], "atr_period": zz["atr_period"], "min_bars_between_pivots": zz["min_bars_between_pivots"], "depth": zz["depth"],
                "build_period_candles": ch["build_period_candles"], "used_candles": build_candles,
                "regression_mode": ch["regression_mode"], "weight_decay": ch["weight_decay"],
+               "zone_mode": ch["zone_mode"], "zone_atr_multiplier": ch["zone_atr_multiplier"],
+               "residual_metric": ch["residual_metric"], "residual_scale": ch["residual_scale"],
+               "touch_mode": ch["touch_mode"],
                "forming_min_high_pivots": ch["forming_min_high_pivots"], "forming_min_low_pivots": ch["forming_min_low_pivots"],
                "confirmed_min_high_pivots": ch["confirmed_min_high_pivots"], "confirmed_min_low_pivots": ch["confirmed_min_low_pivots"],
                "max_structure_violations": ch["max_structure_violations"],

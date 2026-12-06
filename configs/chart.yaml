@@ -1,8 +1,8 @@
 data:
-  instrument: BTC-USDT-SWAP
+  instrument: ATOM-USDT-SWAP
   timeframe: 1H
-  start_date: "2025-01-01"
-  end_date: "2025-02-01"
+  start_date: "2026-10-22"
+  end_date: "2026-11-24"
   cache_dir: data
   results_dir: results
 
@@ -17,6 +17,16 @@ channel:
   build_period_candles: null
   regression_mode: WLS
   weight_decay: 0.9
+  zone_mode: HYBRID
+  zone_atr_multiplier: 0.25
+  residual_metric: MEDIAN_ABS
+  residual_scale: 1.0
+  touch_mode: wick_touch
+  show_zone_mid: true
+  show_zone_inner: true
+  show_zone_outer: true
+  show_zone_fill: true
+  show_zone_width_labels: true
   forming_min_high_pivots: 2
   forming_min_low_pivots: 2
   confirmed_min_high_pivots: 3
@@ -24,7 +34,7 @@ channel:
   max_structure_violations: 1
   equal_pivot_atr_tolerance: 0.2
   touch_atr_tolerance: 0.25
-  breakout_atr_tolerance: 0.5
+  breakout_atr_tolerance: 0.2
   evaluation_horizons: [12, 24, 48, 72, 168]
   evaluation_horizon: 24
   max_lookback_bars: null
