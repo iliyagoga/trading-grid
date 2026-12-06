@@ -324,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-structure-violations", type=int)
     parser.add_argument("--equal-pivot-atr-tolerance", type=float)
     parser.add_argument("--max-lookback-bars", type=int)
+    parser.add_argument("--build-period-candles", type=int)
     parser.add_argument("--channel-view", choices=["CURRENT", "HISTORICAL"])
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
@@ -341,7 +342,7 @@ def main(argv: list[str] | None = None) -> int:
             value = getattr(args, field)
             if value is not None:
                 cfg["zigzag"][field] = value
-        for field in ("min_high_pivots", "min_low_pivots", "max_structure_violations", "equal_pivot_atr_tolerance", "max_lookback_bars"):
+        for field in ("min_high_pivots", "min_low_pivots", "max_structure_violations", "equal_pivot_atr_tolerance", "max_lookback_bars", "build_period_candles"):
             value = getattr(args, field)
             if value is not None:
                 cfg["channel"][field] = value

@@ -14,6 +14,7 @@ zigzag:
   depth: 1
 
 channel:
+  build_period_candles: null
   min_high_pivots: 3
   min_low_pivots: 3
   max_structure_violations: 1

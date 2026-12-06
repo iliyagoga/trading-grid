@@ -60,6 +60,13 @@ def validate_chart_config(cfg: dict) -> dict:
         raise ValueError(f"Invalid ZigZag/channel parameter: {exc}") from exc
     channel = cfg.setdefault("channel", {})
     try:
+        raw_period = channel.get("build_period_candles")
+        if raw_period in (None, "", "None"):
+            channel["build_period_candles"] = None
+        elif isinstance(raw_period, bool) or str(raw_period) != str(int(raw_period)) or int(raw_period) < 1:
+            raise ValueError("build_period_candles")
+        else:
+            channel["build_period_candles"] = int(raw_period)
         tolerance = float(channel.get("equal_pivot_atr_tolerance", 0.2))
         if not math.isfinite(tolerance) or tolerance < 0:
             raise ValueError("equal_pivot_atr_tolerance")
@@ -98,7 +105,9 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
         csv_path = Path(data["cache_dir"]) / f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}.csv"
     zz = cfg["zigzag"]
     ch = cfg["channel"]
-    pivots = calculate_zigzag(candles, zz["deviation"], zz["min_bars_between_pivots"], zz["deviation_mode"], zz["atr_period"], zz["depth"])
+    frame = candles.sort_values("timestamp").reset_index(drop=True)
+    build_candles = min(ch["build_period_candles"] or len(frame), len(frame))
+    pivots = calculate_zigzag(frame.iloc[:build_candles], zz["deviation"], zz["min_bars_between_pivots"], zz["deviation_mode"], zz["atr_period"], zz["depth"])
     versions, history = build_channel_state(candles, pivots, ch["min_high_pivots"], ch["min_low_pivots"], ch["max_structure_violations"], ch["equal_pivot_atr_tolerance"], ch["max_lookback_bars"], zz["atr_period"])
     classified = classify_pivots(candles, pivots, zz["atr_period"], ch["equal_pivot_atr_tolerance"])
     label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_atr{zz['atr_period']}_spacing{zz['min_bars_between_pivots']}_depth{zz['depth']}_minh{ch['min_high_pivots']}_minl{ch['min_low_pivots']}_v{ch['max_structure_violations']}_eq{ch['equal_pivot_atr_tolerance']:g}_look{ch['max_lookback_bars']}_{ch['view_mode']}"
@@ -112,7 +121,6 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     history.to_csv(history_path, index=False)
     versions_path = out / "channel_versions.json"
     versions_path.write_text(json.dumps([version.as_record() for version in versions], indent=2, ensure_ascii=False), encoding="utf-8")
-    frame = candles.sort_values("timestamp").reset_index(drop=True)
     fig, ax = plt.subplots(figsize=(16, 7))
     for i, bar in frame.iterrows():
         color = "#168a70" if bar.close >= bar.open else "#cf5959"
@@ -150,6 +158,8 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
         ax.scatter([p["index"] for p in used], [p["price"] for p in used], s=85, facecolors="none", edgecolors="#111111", linewidths=1.0, label="Regression pivots", zorder=4)
         ax.axvline(version.structure_start_index, color="#555555", linestyle="--", linewidth=0.8, label="Structure start")
         ax.text(0.45, 0.98, f"{version.direction} · HIGH n={version.high_pivots_count}, R²={version.r2_high:.3f}\nLOW n={version.low_pivots_count}, R²={version.r2_low:.3f}", transform=ax.transAxes, va="top", bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
+    if build_candles < len(frame):
+        ax.axvline(build_candles - 0.5, color="#777777", linestyle=":", linewidth=1.2, label="Build period end")
     ticks = np.unique(np.linspace(0, len(frame) - 1, min(9, len(frame)), dtype=int))
     ax.set_xticks(ticks, [str(pd.Timestamp(frame.timestamp.iloc[i]).strftime("%Y-%m-%d %H:%M")) for i in ticks], rotation=30, ha="right")
     # Matplotlib does not reliably include candle patches in autoscaling.
@@ -175,6 +185,7 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     plt.close(fig)
     summary = {"instrument": data["instrument"], "timeframe": data["timeframe"], "start_date": data["start_date"], "end_date": data["end_date"],
                "deviation_mode": zz["deviation_mode"], "deviation": zz["deviation"], "atr_period": zz["atr_period"], "min_bars_between_pivots": zz["min_bars_between_pivots"], "depth": zz["depth"],
+               "build_period_candles": ch["build_period_candles"], "used_candles": build_candles,
                "min_high_pivots": ch["min_high_pivots"], "min_low_pivots": ch["min_low_pivots"], "max_structure_violations": ch["max_structure_violations"],
                "equal_pivot_atr_tolerance": ch["equal_pivot_atr_tolerance"], "max_lookback_bars": ch["max_lookback_bars"],
                "view_mode": ch["view_mode"], "channel_versions": len(versions), "direction": shown_versions[-1].direction if shown_versions else None,
