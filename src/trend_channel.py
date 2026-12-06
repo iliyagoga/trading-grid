@@ -119,13 +119,13 @@ def classify_pivots(candles: pd.DataFrame, pivots: pd.DataFrame, atr_period: int
     return frame
 
 
-def fit_regression(pivots: list[dict], mode: str = "OLS", decay: float = 1.0) -> dict:
-    """Independent OLS/WLS fit. Quality R² is unavailable for only two points."""
-    if len(pivots) < 2 or mode not in ("OLS", "WLS") or not 0 < decay <= 1:
+def fit_regression(pivots: list[dict], decay: float = 0.9) -> dict:
+    """Weighted regression; quality R² is unavailable for only two points."""
+    if len(pivots) < 2 or not 0 < decay <= 1:
         raise ValueError("invalid regression settings")
     x = np.array([p["index"] for p in pivots], dtype=float)
     y = np.array([p["price"] for p in pivots], dtype=float)
-    weights = np.array([decay ** (len(pivots) - 1 - i) for i in range(len(pivots))], dtype=float) if mode == "WLS" else np.ones(len(pivots))
+    weights = np.array([decay ** (len(pivots) - 1 - i) for i in range(len(pivots))], dtype=float)
     # Centering the actual candle indices avoids loss of precision on long histories.
     x_mean = float(np.average(x, weights=weights))
     y_mean = float(np.average(y, weights=weights))
@@ -184,14 +184,14 @@ def crossing_index(version: ChannelVersion) -> float | None:
 def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pivots: int = 3, min_low_pivots: int = 3,
                         max_structure_violations: int = 1, equal_pivot_atr_tolerance: float = 0.2,
                         max_lookback_bars: int | None = None, atr_period: int = 14,
-                        regression_mode: str = "OLS", weight_decay: float = 1.0,
+                        weight_decay: float = 0.9,
                         forming_min_high_pivots: int = 2, forming_min_low_pivots: int = 2,
                         zone_mode: str = "HYBRID", zone_atr_multiplier: float = 0.25,
                         residual_metric: str = "MEDIAN_ABS", residual_scale: float = 1.0,
                         touch_mode: str = "wick_touch", breakout_atr_tolerance: float = 0.2) -> tuple[list[ChannelVersion], pd.DataFrame]:
     if min_high_pivots < 3 or min_low_pivots < 3 or forming_min_high_pivots < 2 or forming_min_low_pivots < 2 or forming_min_high_pivots > min_high_pivots or forming_min_low_pivots > min_low_pivots:
         raise ValueError("invalid forming/confirmed pivot counts")
-    if max_structure_violations < 0 or (max_lookback_bars is not None and max_lookback_bars < 1) or regression_mode not in ("OLS", "WLS") or not 0 < weight_decay <= 1:
+    if max_structure_violations < 0 or (max_lookback_bars is not None and max_lookback_bars < 1) or not 0 < weight_decay <= 1:
         raise ValueError("invalid channel settings")
     if zone_mode not in ZONE_MODES or residual_metric not in RESIDUAL_METRICS or touch_mode not in TOUCH_MODES or any(not np.isfinite(x) or x < 0 for x in (zone_atr_multiplier, residual_scale, breakout_atr_tolerance)):
         raise ValueError("invalid zone settings")
@@ -242,8 +242,8 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
             if len(highs) < forming_min_high_pivots or len(lows) < forming_min_low_pivots:
                 active_channel_id = None
                 continue
-            high_fit = fit_regression(highs, regression_mode, weight_decay)
-            low_fit = fit_regression(lows, regression_mode, weight_decay)
+            high_fit = fit_regression(highs, weight_decay)
+            low_fit = fit_regression(lows, weight_decay)
             atr_now = float(atr_values[i])
             upper_half = zone_half_width(zone_mode, atr_now, zone_atr_multiplier,
                                          residual_width(highs, high_fit["slope"], high_fit["intercept"], residual_metric), residual_scale)
@@ -265,7 +265,7 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
                                      high_fit["weights"], low_fit["weights"],
                                      high_fit["slope"], high_fit["intercept"], high_fit["r2"], high_fit["weighted_r2"], high_fit["rmse"], len(highs),
                                      low_fit["slope"], low_fit["intercept"], low_fit["r2"], low_fit["weighted_r2"], low_fit["rmse"], len(lows),
-                                     regression_mode, weight_decay, None, upper_half, lower_half, zone_mode,
+                                     "WLS", weight_decay, None, upper_half, lower_half, zone_mode,
                                      zone_atr_multiplier, residual_metric, residual_scale,
                                      atr_now if np.isfinite(atr_now) else None,
                                      100 * high_inside / len(highs), 100 * low_inside / len(lows),
@@ -341,8 +341,8 @@ def summarize_channels(versions: list[ChannelVersion], candle_count: int) -> lis
 
 def build_channel(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pivots: int = 3, min_low_pivots: int = 3,
                   max_structure_violations: int = 1, equal_pivot_atr_tolerance: float = 0.2,
-                  max_lookback_bars: int | None = None, atr_period: int = 14, regression_mode: str = "OLS", weight_decay: float = 1.0,
+                  max_lookback_bars: int | None = None, atr_period: int = 14, weight_decay: float = 0.9,
                   forming_min_high_pivots: int = 2, forming_min_low_pivots: int = 2, **zone_settings) -> pd.DataFrame:
     return build_channel_state(candles, pivots, min_high_pivots, min_low_pivots, max_structure_violations,
-                               equal_pivot_atr_tolerance, max_lookback_bars, atr_period, regression_mode, weight_decay,
+                               equal_pivot_atr_tolerance, max_lookback_bars, atr_period, weight_decay,
                                forming_min_high_pivots, forming_min_low_pivots, **zone_settings)[1]

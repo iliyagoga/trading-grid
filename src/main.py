@@ -325,7 +325,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--forming-min-low-pivots", type=int)
     parser.add_argument("--confirmed-min-high-pivots", type=int)
     parser.add_argument("--confirmed-min-low-pivots", type=int)
-    parser.add_argument("--regression-mode", choices=["OLS", "WLS"])
     parser.add_argument("--weight-decay", type=float)
     parser.add_argument("--zone-mode", choices=["ATR", "RESIDUAL", "HYBRID"])
     parser.add_argument("--zone-atr-multiplier", type=float)
@@ -356,7 +355,7 @@ def main(argv: list[str] | None = None) -> int:
             value = getattr(args, field)
             if value is not None:
                 cfg["zigzag"][field] = value
-        for field in ("forming_min_high_pivots", "forming_min_low_pivots", "confirmed_min_high_pivots", "confirmed_min_low_pivots", "regression_mode", "weight_decay", "zone_mode", "zone_atr_multiplier", "residual_metric", "residual_scale", "touch_mode", "touch_atr_tolerance", "breakout_atr_tolerance", "evaluation_horizon", "max_structure_violations", "equal_pivot_atr_tolerance", "max_lookback_bars", "build_period_candles"):
+        for field in ("forming_min_high_pivots", "forming_min_low_pivots", "confirmed_min_high_pivots", "confirmed_min_low_pivots", "weight_decay", "zone_mode", "zone_atr_multiplier", "residual_metric", "residual_scale", "touch_mode", "touch_atr_tolerance", "breakout_atr_tolerance", "evaluation_horizon", "max_structure_violations", "equal_pivot_atr_tolerance", "max_lookback_bars", "build_period_candles"):
             value = getattr(args, field)
             if value is not None:
                 cfg["channel"][field] = value

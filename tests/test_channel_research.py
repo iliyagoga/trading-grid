@@ -25,21 +25,20 @@ def pivot_frame():
     return pd.DataFrame(rows)
 
 
-def test_wls_decay_one_equals_ols_and_two_point_quality_is_unavailable():
+def test_equal_weights_and_two_point_quality_is_unavailable():
     points = [{"index": i, "price": p} for i, p in ((2, 10), (6, 14), (9, 15), (14, 17))]
-    ols = fit_regression(points)
-    weighted = fit_regression(points, "WLS", 1)
-    assert weighted["slope"] == pytest.approx(ols["slope"])
-    assert weighted["intercept"] == pytest.approx(ols["intercept"])
+    weighted = fit_regression(points, 1)
+    assert weighted["slope"] == pytest.approx(43 / 76.75)
+    assert weighted["intercept"] == pytest.approx(14 - 7.75 * 43 / 76.75)
     assert weighted["weights"] == [1] * 4
     assert fit_regression(points[:2])["r2"] is None
-    assert fit_regression(points, "WLS", .5)["weights"] == [.125, .25, .5, 1]
+    assert fit_regression(points, .5)["weights"] == [.125, .25, .5, 1]
 
 
 @pytest.mark.parametrize("prices,direction", [([120, 115, 110, 105], "DOWN"), ([105, 110, 115, 120], "UP")])
 def test_stable_trend_slope(prices, direction):
     points = [{"index": i * 4, "price": price} for i, price in enumerate(prices)]
-    fit = fit_regression(points, "WLS", .9)
+    fit = fit_regression(points, .9)
     assert (fit["slope"] > 0) == (direction == "UP")
     assert fit["r2"] == pytest.approx(1)
 
@@ -47,9 +46,9 @@ def test_stable_trend_slope(prices, direction):
 @pytest.mark.parametrize("prices,accelerating", [([100, 103, 107, 112], True), ([100, 106, 111, 115], False)])
 def test_weighted_fit_tracks_speed_change(prices, accelerating):
     points = [{"index": i * 4, "price": price} for i, price in enumerate(prices)]
-    ols = fit_regression(points)
-    recent = fit_regression(points, "WLS", .5)
-    assert (recent["slope"] > ols["slope"]) == accelerating
+    equal_weights = fit_regression(points, 1)
+    recent = fit_regression(points, .5)
+    assert (recent["slope"] > equal_weights["slope"]) == accelerating
 
 
 def test_insufficient_extremes_leave_channel_undefined():
@@ -62,7 +61,7 @@ def test_insufficient_extremes_leave_channel_undefined():
 def test_channel_versions_are_causal_and_immutable():
     frame = candles([100] * 32)
     pivots = pivot_frame()
-    versions, history = build_channel_state(frame, pivots, regression_mode="WLS", weight_decay=.9,
+    versions, history = build_channel_state(frame, pivots, weight_decay=.9,
                                             atr_period=2, equal_pivot_atr_tolerance=0)
     assert any(v.state == "FORMING" for v in versions)
     assert any(v.state == "CONFIRMED" for v in versions)
@@ -72,7 +71,7 @@ def test_channel_versions_are_causal_and_immutable():
     assert versions[0].active_until_index == versions[1].formed_index
     with pytest.raises(Exception):
         versions[0].k_high = 0
-    short, _ = build_channel_state(frame.iloc[:21], pivots[pivots.confirmed_index < 21], regression_mode="WLS",
+    short, _ = build_channel_state(frame.iloc[:21], pivots[pivots.confirmed_index < 21],
                                    weight_decay=.9, atr_period=2, equal_pivot_atr_tolerance=0)
     assert [v.as_record() for v in versions if v.formed_index < 21][:-1] == [v.as_record() for v in short][:-1]
     assert summarize_channels(versions, len(frame))[0]["forming_at_index"] is not None
@@ -94,7 +93,7 @@ def test_small_parameter_comparison_writes_csv(tmp_path):
                                  "zigzag": {"atr_period": 2, "min_bars_between_pivots": 1, "depth": 1},
                                  "channel": {"evaluation_horizon": 2, "equal_pivot_atr_tolerance": 0}})
     path = tmp_path / "comparison.csv"
-    result = compare_channels(candles(prices), cfg, path, deviations=(2,), depths=(1,), modes=("OLS", "WLS"), decays=(1,), violations=(1,))
-    assert len(result) == 2
+    result = compare_channels(candles(prices), cfg, path, deviations=(2,), depths=(1,), decays=(1,), violations=(1,))
+    assert len(result) == 1
     assert path.exists()
-    assert set(result.regression_mode) == {"OLS", "WLS"}
+    assert set(result.regression_mode) == {"WLS"}

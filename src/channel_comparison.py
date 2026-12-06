@@ -14,7 +14,7 @@ from .zigzag import calculate_zigzag
 
 def compare_channels(candles: pd.DataFrame, cfg: dict, output_csv: str | Path | None = None,
                      deviations=(2, 3, 4, 5), depths=(5, 10, 15),
-                     modes=("OLS", "WLS"), decays=(0.7, 0.8, 0.9, 0.95, 1.0),
+                     decays=(0.7, 0.8, 0.9, 0.95, 1.0),
                      violations=(0, 1, 2)) -> pd.DataFrame:
     """Score frozen confirmed versions at the configured horizon, never fitted to forecast bars."""
     frame = candles.sort_values("timestamp").reset_index(drop=True)
@@ -24,10 +24,10 @@ def compare_channels(candles: pd.DataFrame, cfg: dict, output_csv: str | Path | 
     rows = []
     for deviation, depth in product(deviations, depths):
         pivots = calculate_zigzag(frame, deviation, zz["min_bars_between_pivots"], "ATR", zz["atr_period"], depth)
-        for mode, decay, allowed in product(modes, decays, violations):
+        for decay, allowed in product(decays, violations):
             versions, _ = build_channel_state(frame, pivots, 3, 3,
                                               allowed, ch["equal_pivot_atr_tolerance"], ch["max_lookback_bars"], zz["atr_period"],
-                                              mode, decay, 2, 2, ch["zone_mode"], ch["zone_atr_multiplier"],
+                                              decay, 2, 2, ch["zone_mode"], ch["zone_atr_multiplier"],
                                               ch["residual_metric"], ch["residual_scale"], ch["touch_mode"], ch["breakout_atr_tolerance"])
             samples = []
             for version in versions:
@@ -45,7 +45,7 @@ def compare_channels(candles: pd.DataFrame, cfg: dict, output_csv: str | Path | 
             breakout = float(sample.bars_to_first_breakout.notna().mean()) if count else None
             # Narrow, accurate, durable channels score best. R² alone has no role.
             score = (coverage / 100 - 0.05 * width - 0.15 * outside - 0.15 * breakout) if count else None
-            rows.append({"atr_deviation": deviation, "depth": depth, "regression_mode": mode, "weight_decay": decay,
+            rows.append({"atr_deviation": deviation, "depth": depth, "regression_mode": "WLS", "weight_decay": decay,
                          "max_structure_violations": allowed, "forming_high": 2,
                          "forming_low": 2, "confirmed_high": 3,
                          "confirmed_low": 3, "horizon": horizon,

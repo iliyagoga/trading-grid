@@ -15,7 +15,6 @@ zigzag:
 
 channel:
   build_period_candles: null
-  regression_mode: WLS
   weight_decay: 0.9
   zone_mode: HYBRID
   zone_atr_multiplier: 0.25

@@ -72,9 +72,8 @@ def validate_chart_config(cfg: dict) -> dict:
     try:
         if channel["forming_min_high_pivots"] > channel["confirmed_min_high_pivots"] or channel["forming_min_low_pivots"] > channel["confirmed_min_low_pivots"]:
             raise ValueError("forming minimum cannot exceed confirmed minimum")
-        channel["regression_mode"] = str(channel.get("regression_mode", "WLS")).upper()
-        if channel["regression_mode"] not in ("OLS", "WLS"):
-            raise ValueError("regression_mode")
+        if "regression_mode" in channel and str(channel.pop("regression_mode")).upper() != "WLS":
+            raise ValueError("Only weighted regression is supported")
         channel["zone_mode"] = str(channel.get("zone_mode", "HYBRID")).upper()
         channel["residual_metric"] = str(channel.get("residual_metric", "MEDIAN_ABS")).upper()
         channel["touch_mode"] = str(channel.get("touch_mode", "wick_touch"))
@@ -161,12 +160,12 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     pivots = calculate_zigzag(frame.iloc[:build_candles], zz["deviation"], zz["min_bars_between_pivots"], zz["deviation_mode"], zz["atr_period"], zz["depth"])
     versions, history = build_channel_state(frame, pivots, ch["confirmed_min_high_pivots"], ch["confirmed_min_low_pivots"],
                                             ch["max_structure_violations"], ch["equal_pivot_atr_tolerance"], ch["max_lookback_bars"], zz["atr_period"],
-                                            ch["regression_mode"], ch["weight_decay"], ch["forming_min_high_pivots"], ch["forming_min_low_pivots"],
+                                            ch["weight_decay"], ch["forming_min_high_pivots"], ch["forming_min_low_pivots"],
                                             ch["zone_mode"], ch["zone_atr_multiplier"], ch["residual_metric"], ch["residual_scale"],
                                             ch["touch_mode"], ch["breakout_atr_tolerance"])
     classified = classify_pivots(candles, pivots, zz["atr_period"], ch["equal_pivot_atr_tolerance"])
     fingerprint = hashlib.sha256(json.dumps({"zigzag": zz, "channel": {k: v for k, v in ch.items() if k != "build_period_candles"}}, sort_keys=True).encode()).hexdigest()[:10]
-    label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_{ch['regression_mode']}_{ch['view_mode']}_{fingerprint}"
+    label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_WLS_{ch['view_mode']}_{fingerprint}"
     out = Path(data["results_dir"]) / "charts" / label
     out.mkdir(parents=True, exist_ok=True)
     pivot_path = out / "pivots.csv"
@@ -284,7 +283,7 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     # hourly chart, matching the reference's inset price series.
     x_padding = max(2.0, len(frame) * 0.05)
     ax.set_xlim(-x_padding, len(frame) - 1 + x_padding)
-    ax.set(title=f"{data['instrument']} · {data['timeframe']} · {zz['deviation_mode']} deviation {zz['deviation']:g} · {ch['view_mode']} · {ch['regression_mode']}", xlabel="UTC", ylabel="Price (USDT)")
+    ax.set(title=f"{data['instrument']} · {data['timeframe']} · {zz['deviation_mode']} deviation {zz['deviation']:g} · {ch['view_mode']} · WLS", xlabel="UTC", ylabel="Price (USDT)")
     ax.grid(alpha=0.2)
     ax.legend(loc="best")
     fig.tight_layout()
@@ -294,7 +293,7 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     summary = {"instrument": data["instrument"], "timeframe": data["timeframe"], "start_date": data["start_date"], "end_date": data["end_date"],
                "deviation_mode": zz["deviation_mode"], "deviation": zz["deviation"], "atr_period": zz["atr_period"], "min_bars_between_pivots": zz["min_bars_between_pivots"], "depth": zz["depth"],
                "build_period_candles": ch["build_period_candles"], "used_candles": build_candles,
-               "regression_mode": ch["regression_mode"], "weight_decay": ch["weight_decay"],
+               "regression_mode": "WLS", "weight_decay": ch["weight_decay"],
                "zone_mode": ch["zone_mode"], "zone_atr_multiplier": ch["zone_atr_multiplier"],
                "residual_metric": ch["residual_metric"], "residual_scale": ch["residual_scale"],
                "touch_mode": ch["touch_mode"],

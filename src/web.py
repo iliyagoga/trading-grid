@@ -21,7 +21,6 @@ PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name=
 <label>ZigZag · depth, свечей<input type="number" min="1" step="1" name="depth" value="{{cfg.zigzag.depth}}" required></label>
 <label>ZigZag · период ATR<input type="number" min="1" step="1" name="atr_period" value="{{cfg.zigzag.atr_period}}" required></label>
 <label>ZigZag · свечей между экстремумами<input type="number" min="1" step="1" name="min_bars_between_pivots" value="{{cfg.zigzag.min_bars_between_pivots}}" required></label>
-<label>Регрессия<select name="regression_mode"><option value="WLS" {% if cfg.channel.regression_mode=='WLS' %}selected{% endif %}>WLS</option><option value="OLS" {% if cfg.channel.regression_mode=='OLS' %}selected{% endif %}>OLS</option></select></label>
 <label>Вес старых экстремумов · decay<input type="number" min="0.01" max="1" step="0.01" name="weight_decay" value="{{cfg.channel.weight_decay}}" required></label>
 <label>Режим зон<select name="zone_mode">{% for mode in ('ATR','RESIDUAL','HYBRID') %}<option value="{{mode}}" {% if cfg.channel.zone_mode==mode %}selected{% endif %}>{{mode}}</option>{% endfor %}</select></label>
 <label>Толщина зоны, ATR<input type="number" min="0" step="0.01" name="zone_atr_multiplier" value="{{cfg.channel.zone_atr_multiplier}}" required></label>
@@ -63,7 +62,7 @@ def create_app(base_cfg: dict) -> Flask:
             cfg["data"][field] = str(values[field]).strip()
         for field in ("deviation_mode", "deviation", "atr_period", "min_bars_between_pivots", "depth"):
             cfg["zigzag"][field] = values[field]
-        for field in ("regression_mode", "weight_decay", "zone_mode", "zone_atr_multiplier", "residual_metric", "residual_scale", "touch_mode", "show_zone_mid", "show_zone_inner", "show_zone_outer", "show_zone_fill", "show_zone_width_labels", "forming_min_high_pivots", "forming_min_low_pivots", "confirmed_min_high_pivots", "confirmed_min_low_pivots", "max_structure_violations", "equal_pivot_atr_tolerance", "touch_atr_tolerance", "breakout_atr_tolerance", "evaluation_horizon", "max_lookback_bars", "view_mode", "build_period_candles"):
+        for field in ("weight_decay", "zone_mode", "zone_atr_multiplier", "residual_metric", "residual_scale", "touch_mode", "show_zone_mid", "show_zone_inner", "show_zone_outer", "show_zone_fill", "show_zone_width_labels", "forming_min_high_pivots", "forming_min_low_pivots", "confirmed_min_high_pivots", "confirmed_min_low_pivots", "max_structure_violations", "equal_pivot_atr_tolerance", "touch_atr_tolerance", "breakout_atr_tolerance", "evaluation_horizon", "max_lookback_bars", "view_mode", "build_period_candles"):
             if field in values:
                 cfg["channel"][field] = values[field]
         for old, new in (("min_high_pivots", "confirmed_min_high_pivots"), ("min_low_pivots", "confirmed_min_low_pivots")):
