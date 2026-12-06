@@ -21,20 +21,28 @@ PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name=
 <label>ZigZag · depth, свечей<input type="number" min="1" step="1" name="depth" value="{{cfg.zigzag.depth}}" required></label>
 <label>ZigZag · период ATR<input type="number" min="1" step="1" name="atr_period" value="{{cfg.zigzag.atr_period}}" required></label>
 <label>ZigZag · свечей между экстремумами<input type="number" min="1" step="1" name="min_bars_between_pivots" value="{{cfg.zigzag.min_bars_between_pivots}}" required></label>
-<label>Минимум максимумов<input type="number" min="3" step="1" name="min_high_pivots" value="{{cfg.channel.min_high_pivots}}" required></label>
-<label>Минимум минимумов<input type="number" min="3" step="1" name="min_low_pivots" value="{{cfg.channel.min_low_pivots}}" required></label>
+<label>Регрессия<select name="regression_mode"><option value="WLS" {% if cfg.channel.regression_mode=='WLS' %}selected{% endif %}>WLS</option><option value="OLS" {% if cfg.channel.regression_mode=='OLS' %}selected{% endif %}>OLS</option></select></label>
+<label>Вес старых экстремумов · decay<input type="number" min="0.01" max="1" step="0.01" name="weight_decay" value="{{cfg.channel.weight_decay}}" required></label>
+<label>FORMING · максимумов<input type="number" min="2" step="1" name="forming_min_high_pivots" value="{{cfg.channel.forming_min_high_pivots}}" required></label>
+<label>FORMING · минимумов<input type="number" min="2" step="1" name="forming_min_low_pivots" value="{{cfg.channel.forming_min_low_pivots}}" required></label>
+<label>CONFIRMED · максимумов<input type="number" min="3" step="1" name="confirmed_min_high_pivots" value="{{cfg.channel.confirmed_min_high_pivots}}" required></label>
+<label>CONFIRMED · минимумов<input type="number" min="3" step="1" name="confirmed_min_low_pivots" value="{{cfg.channel.confirmed_min_low_pivots}}" required></label>
 <label>Допустимых нарушений структуры<input type="number" min="0" step="1" name="max_structure_violations" value="{{cfg.channel.max_structure_violations}}" required></label>
 <label>Допуск равенства, ATR<input type="number" min="0" step="0.01" name="equal_pivot_atr_tolerance" value="{{cfg.channel.equal_pivot_atr_tolerance}}" required></label>
+<label>Зона касания, ATR<input type="number" min="0" step="0.01" name="touch_atr_tolerance" value="{{cfg.channel.touch_atr_tolerance}}" required></label>
+<label>Порог пробоя, ATR<input type="number" min="0" step="0.01" name="breakout_atr_tolerance" value="{{cfg.channel.breakout_atr_tolerance}}" required></label>
+<label>Горизонт оценки, свечей<select name="evaluation_horizon">{% for h in cfg.channel.evaluation_horizons %}<option value="{{h}}" {% if cfg.channel.evaluation_horizon==h %}selected{% endif %}>{{h}}</option>{% endfor %}</select></label>
 <label>Макс. глубина истории, свечей<input type="number" min="1" step="1" name="max_lookback_bars" value="{{cfg.channel.max_lookback_bars if cfg.channel.max_lookback_bars is not none else ''}}"></label>
 <label>Отображение канала<select name="view_mode"><option value="CURRENT" {% if cfg.channel.view_mode=='CURRENT' %}selected{% endif %}>CURRENT — последняя версия</option><option value="HISTORICAL" {% if cfg.channel.view_mode=='HISTORICAL' %}selected{% endif %}>HISTORICAL — история версий</option></select></label></div>
 <button name="action" value="download">Загрузить CSV</button><button class="secondary" name="action" value="calculate">Рассчитать и построить график</button></form>
 {% if message %}<p class="msg {% if error %}error{% endif %}">{{message}}{% if csv_link %} <a href="{{csv_link}}">Скачать CSV</a>{% endif %}</p>{% endif %}
-{% if chart %}<article class="card" id="selected-chart"><h2>{{chart.instrument}} · {{chart.timeframe}} · {{chart.start_date}} — {{chart.end_date}}</h2><p><a id="data-link" href="{{chart.data_url}}">Данные CSV</a> · <a id="pivot-link" href="{{chart.pivot_url}}">ZigZag CSV</a> · <a id="channel-link" href="{{chart.channel_url}}">История канала CSV</a> · <a id="versions-link" href="{{chart.versions_url}}">Версии JSON</a> · <a id="image-link" href="{{chart.image_url}}">PNG</a></p><img id="chart-image" class="chart" src="{{chart.image_url}}" alt="График {{chart.instrument}}">
+{% if chart %}<article class="card" id="selected-chart"><h2>{{chart.instrument}} · {{chart.timeframe}} · {{chart.start_date}} — {{chart.end_date}}</h2><p><a id="data-link" href="{{chart.data_url}}">Данные CSV</a> · <a id="pivot-link" href="{{chart.pivot_url}}">ZigZag CSV</a> · <a id="channel-link" href="{{chart.channel_url}}">История канала CSV</a> · <a id="versions-link" href="{{chart.versions_url}}">Версии JSON</a> · <a id="lifecycle-link" href="{{chart.lifecycle_url}}">Жизненный цикл JSON</a> · <a id="evaluation-link" href="{{chart.evaluation_url}}">Оценка CSV</a> · <a id="image-link" href="{{chart.image_url}}">PNG</a></p><img id="chart-image" class="chart" src="{{chart.image_url}}" alt="График {{chart.instrument}}">
 <div class="sliderrow"><strong>Период построения: <span id="candle-count">{{chart.used_candles}}</span> из {{chart.candles}} свечей</strong><small id="slider-status"></small></div>
-<input class="slider" id="build-slider" type="range" min="1" max="{{chart.candles}}" value="{{chart.used_candles}}" aria-label="Количество свечей для расчёта"></article>
+<input class="slider" id="build-slider" type="range" min="1" max="{{chart.candles}}" value="{{chart.used_candles}}" aria-label="Количество свечей для расчёта"><h3>Оценка замороженного канала после ползунка</h3><div style="overflow-x:auto"><table id="forecast-table" border="1" cellpadding="6"><thead><tr><th>Горизонт</th><th>Статус</th><th>Свечей</th><th>Close внутри, %</th><th>Свеча внутри, %</th><th>Выше, %</th><th>Ниже, %</th><th>Отклонение, ATR</th><th>Касания верх/низ</th><th>Первый пробой, свечей</th><th>Ширина, ATR</th></tr></thead><tbody></tbody></table></div></article>
 <script>const slider=document.getElementById('build-slider'),hidden=document.getElementById('build-period-field'),count=document.getElementById('candle-count'),status=document.getElementById('slider-status'),form=document.getElementById('chart-form');let timer=null,busy=false,pending=false;
-async function recalculate(){if(busy){pending=true;return}busy=true;const wanted=slider.value;status.textContent='Пересчёт…';try{const payload=Object.fromEntries(new FormData(form));payload.build_period_candles=wanted;const response=await fetch('/recalculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const result=await response.json();if(!response.ok)throw Error(result.error||'Ошибка расчёта');if(slider.value===wanted){document.getElementById('chart-image').src=result.image_url;document.getElementById('image-link').href=result.image_url;document.getElementById('pivot-link').href=result.pivot_url;document.getElementById('channel-link').href=result.channel_url;document.getElementById('versions-link').href=result.versions_url;status.textContent='Готово'}}catch(error){status.textContent=error.message}finally{busy=false;if(pending){pending=false;recalculate()}}}
-slider.addEventListener('input',()=>{hidden.value=slider.value;count.textContent=slider.value;clearTimeout(timer);timer=setTimeout(recalculate,300)});</script>{% endif %}
+async function recalculate(){if(busy){pending=true;return}busy=true;const wanted=slider.value;status.textContent='Пересчёт…';try{const payload=Object.fromEntries(new FormData(form));payload.build_period_candles=wanted;const response=await fetch('/recalculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const result=await response.json();if(!response.ok)throw Error(result.error||'Ошибка расчёта');if(slider.value===wanted){document.getElementById('chart-image').src=result.image_url;document.getElementById('image-link').href=result.image_url;document.getElementById('pivot-link').href=result.pivot_url;document.getElementById('channel-link').href=result.channel_url;document.getElementById('versions-link').href=result.versions_url;document.getElementById('lifecycle-link').href=result.lifecycle_url;document.getElementById('evaluation-link').href=result.evaluation_url;renderMetrics(result.evaluation);status.textContent='Готово'}}catch(error){status.textContent=error.message}finally{busy=false;if(pending){pending=false;recalculate()}}}
+function renderMetrics(rows){const body=document.querySelector('#forecast-table tbody');body.replaceChildren();for(const row of rows){const tr=document.createElement('tr');for(const value of [row.horizon,row.status,row.evaluated_candles,row.close_inside_pct,row.full_candle_inside_pct,row.close_above_pct,row.close_below_pct,row.mean_outside_deviation_atr,`${row.upper_touch_events}/${row.lower_touch_events}`,row.bars_to_first_breakout,row.mean_width_atr]){const td=document.createElement('td');td.textContent=value==null?'—':typeof value==='number'?Number(value.toFixed(2)):value;tr.appendChild(td)}body.appendChild(tr)}}
+renderMetrics({{chart.evaluation|tojson}});slider.addEventListener('input',()=>{hidden.value=slider.value;count.textContent=slider.value;clearTimeout(timer);timer=setTimeout(recalculate,300)});</script>{% endif %}
 </main></body></html>"""
 
 
@@ -49,8 +57,12 @@ def create_app(base_cfg: dict) -> Flask:
             cfg["data"][field] = str(values[field]).strip()
         for field in ("deviation_mode", "deviation", "atr_period", "min_bars_between_pivots", "depth"):
             cfg["zigzag"][field] = values[field]
-        for field in ("min_high_pivots", "min_low_pivots", "max_structure_violations", "equal_pivot_atr_tolerance", "max_lookback_bars", "view_mode", "build_period_candles"):
-            cfg["channel"][field] = values.get(field, "")
+        for field in ("regression_mode", "weight_decay", "forming_min_high_pivots", "forming_min_low_pivots", "confirmed_min_high_pivots", "confirmed_min_low_pivots", "max_structure_violations", "equal_pivot_atr_tolerance", "touch_atr_tolerance", "breakout_atr_tolerance", "evaluation_horizon", "max_lookback_bars", "view_mode", "build_period_candles"):
+            if field in values:
+                cfg["channel"][field] = values[field]
+        for old, new in (("min_high_pivots", "confirmed_min_high_pivots"), ("min_low_pivots", "confirmed_min_low_pivots")):
+            if old in values and new not in values:
+                cfg["channel"][new] = values[old]
         return validate_chart_config(cfg)
 
     def chart_payload(result: dict) -> dict:
@@ -60,7 +72,9 @@ def create_app(base_cfg: dict) -> Flask:
                 "data_url": url_for("data_file", filename=Path(result["data_csv"]).name),
                 "pivot_url": url_for("chart_file", filename=f"{folder}/pivots.csv"),
                 "channel_url": url_for("chart_file", filename=f"{folder}/channel_history.csv"),
-                "versions_url": url_for("chart_file", filename=f"{folder}/channel_versions.json")}
+                "versions_url": url_for("chart_file", filename=f"{folder}/channel_versions.json"),
+                "lifecycle_url": url_for("chart_file", filename=f"{folder}/channels.json"),
+                "evaluation_url": url_for("chart_file", filename=f"{folder}/forecast_evaluation.csv")}
 
     @app.route("/", methods=["GET", "POST"])
     def index():

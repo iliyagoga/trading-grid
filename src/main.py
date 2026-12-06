@@ -305,7 +305,7 @@ def cmd_compound(cfg: dict, instrument: str, months: int = 6, selected_model: st
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="OKX neutral-grid historical backtester")
-    parser.add_argument("command", nargs="?", choices=["download", "run", "study", "monthly", "compound", "chart", "serve", "test"], default="run")
+    parser.add_argument("command", nargs="?", choices=["download", "run", "study", "monthly", "compound", "chart", "compare", "serve", "test"], default="run")
     parser.add_argument("--config")
     parser.add_argument("--instrument", help="Override configured instrument")
     parser.add_argument("--model", choices=["high_first", "low_first", "conservative"])
@@ -321,6 +321,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--depth", type=int)
     parser.add_argument("--min-high-pivots", type=int)
     parser.add_argument("--min-low-pivots", type=int)
+    parser.add_argument("--forming-min-high-pivots", type=int)
+    parser.add_argument("--forming-min-low-pivots", type=int)
+    parser.add_argument("--confirmed-min-high-pivots", type=int)
+    parser.add_argument("--confirmed-min-low-pivots", type=int)
+    parser.add_argument("--regression-mode", choices=["OLS", "WLS"])
+    parser.add_argument("--weight-decay", type=float)
+    parser.add_argument("--touch-atr-tolerance", type=float)
+    parser.add_argument("--breakout-atr-tolerance", type=float)
+    parser.add_argument("--evaluation-horizon", type=int)
     parser.add_argument("--max-structure-violations", type=int)
     parser.add_argument("--equal-pivot-atr-tolerance", type=float)
     parser.add_argument("--max-lookback-bars", type=int)
@@ -332,7 +341,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "test":
         import pytest
         return int(pytest.main(["-q", "tests"]))
-    if args.command in ("chart", "serve"):
+    if args.command in ("chart", "compare", "serve"):
         from .charting import create_chart, load_chart_config, validate_chart_config
         cfg = load_chart_config(args.config or "configs/chart.yaml")
         for field, value in (("instrument", args.instrument), ("timeframe", args.timeframe), ("start_date", args.start_date), ("end_date", args.end_date)):
@@ -342,15 +351,27 @@ def main(argv: list[str] | None = None) -> int:
             value = getattr(args, field)
             if value is not None:
                 cfg["zigzag"][field] = value
-        for field in ("min_high_pivots", "min_low_pivots", "max_structure_violations", "equal_pivot_atr_tolerance", "max_lookback_bars", "build_period_candles"):
+        for field in ("forming_min_high_pivots", "forming_min_low_pivots", "confirmed_min_high_pivots", "confirmed_min_low_pivots", "regression_mode", "weight_decay", "touch_atr_tolerance", "breakout_atr_tolerance", "evaluation_horizon", "max_structure_violations", "equal_pivot_atr_tolerance", "max_lookback_bars", "build_period_candles"):
             value = getattr(args, field)
             if value is not None:
                 cfg["channel"][field] = value
+        for old, new in (("min_high_pivots", "confirmed_min_high_pivots"), ("min_low_pivots", "confirmed_min_low_pivots")):
+            value = getattr(args, old)
+            if value is not None:
+                cfg["channel"][new] = value
         if args.channel_view is not None:
             cfg["channel"]["view_mode"] = args.channel_view
         validate_chart_config(cfg)
         if args.command == "chart":
             print(json.dumps(create_chart(cfg), indent=2, ensure_ascii=False))
+        elif args.command == "compare":
+            from .charting import download_chart_data
+            from .channel_comparison import compare_channels
+            from pathlib import Path
+            frame, _ = download_chart_data(cfg)
+            path = Path(cfg["data"]["results_dir"]) / "charts" / "parameter_comparison.csv"
+            comparison = compare_channels(frame, cfg, path)
+            print(json.dumps({"csv": str(path), "configurations": len(comparison), "top": comparison.head(10).to_dict("records")}, ensure_ascii=False, indent=2))
         else:
             from .web import create_app
             create_app(cfg).run(host=args.host, port=args.port, debug=False)

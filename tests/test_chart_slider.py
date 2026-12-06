@@ -28,6 +28,9 @@ def test_slider_recalculates_from_prefix_and_extends_channel(tmp_path):
     assert page.status_code == 200
     assert page.text.count('id="selected-chart"') == 1
     assert 'id="build-slider"' in page.text
+    assert 'id="forecast-table"' in page.text
+    assert 'name="weight_decay"' in page.text
+    assert 'name="evaluation_horizon"' in page.text
     values = {"instrument": "BTC-USDT-SWAP", "timeframe": "1H", "start_date": "2025-01-01",
               "end_date": "2025-01-02", "deviation_mode": "percent", "deviation": "10", "atr_period": "2",
               "min_bars_between_pivots": "1", "depth": "1", "min_high_pivots": "3", "min_low_pivots": "3",
@@ -38,6 +41,8 @@ def test_slider_recalculates_from_prefix_and_extends_channel(tmp_path):
     result = response.json
     assert result["used_candles"] == 12
     assert result["candles"] == 16
+    assert len(result["evaluation"]) == 5
+    assert result["evaluation"][0]["horizon"] == 12
     pivots = pd.read_csv(result["pivot_csv"])
     history = pd.read_csv(result["channel_csv"])
     versions = json.loads(open(result["versions_json"], encoding="utf-8").read())

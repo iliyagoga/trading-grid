@@ -7,17 +7,25 @@ data:
   results_dir: results
 
 zigzag:
-  deviation_mode: percent
+  deviation_mode: ATR
   deviation: 5.0
   atr_period: 14
-  min_bars_between_pivots: 1
-  depth: 1
+  min_bars_between_pivots: 5
+  depth: 10
 
 channel:
   build_period_candles: null
-  min_high_pivots: 3
-  min_low_pivots: 3
+  regression_mode: WLS
+  weight_decay: 0.9
+  forming_min_high_pivots: 2
+  forming_min_low_pivots: 2
+  confirmed_min_high_pivots: 3
+  confirmed_min_low_pivots: 3
   max_structure_violations: 1
   equal_pivot_atr_tolerance: 0.2
+  touch_atr_tolerance: 0.25
+  breakout_atr_tolerance: 0.5
+  evaluation_horizons: [12, 24, 48, 72, 168]
+  evaluation_horizon: 24
   max_lookback_bars: null
   view_mode: CURRENT
