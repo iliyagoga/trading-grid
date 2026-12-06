@@ -16,7 +16,7 @@ import yaml
 
 from .market_data import load_or_fetch, report_gaps
 from .zigzag import calculate_zigzag
-from .trend_channel import build_channel_state
+from .trend_channel import build_channel_state, classify_pivots
 
 TIMEFRAMES = ("1m", "5m", "15m", "1H", "4H", "1D")
 
@@ -50,7 +50,7 @@ def validate_chart_config(cfg: dict) -> dict:
         zigzag["deviation"] = float(zigzag.get("deviation", 5.0))
         if not math.isfinite(zigzag["deviation"]) or zigzag["deviation"] <= 0 or (zigzag["deviation_mode"] == "percent" and zigzag["deviation"] >= 100):
             raise ValueError("invalid deviation")
-        for section, key, default, minimum in (("zigzag", "atr_period", 14, 1), ("zigzag", "min_bars_between_pivots", 1, 1), ("zigzag", "depth", 1, 1), ("channel", "high_pivots_count", 3, 3), ("channel", "low_pivots_count", 3, 3)):
+        for section, key, default, minimum in (("zigzag", "atr_period", 14, 1), ("zigzag", "min_bars_between_pivots", 1, 1), ("zigzag", "depth", 1, 1), ("channel", "min_high_pivots", 3, 3), ("channel", "min_low_pivots", 3, 3), ("channel", "max_structure_violations", 1, 0)):
             target = cfg.setdefault(section, {})
             raw = target.get(key, default)
             if isinstance(raw, bool) or str(raw) != str(int(raw)) or int(raw) < minimum:
@@ -59,6 +59,20 @@ def validate_chart_config(cfg: dict) -> dict:
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Invalid ZigZag/channel parameter: {exc}") from exc
     channel = cfg.setdefault("channel", {})
+    try:
+        tolerance = float(channel.get("equal_pivot_atr_tolerance", 0.2))
+        if not math.isfinite(tolerance) or tolerance < 0:
+            raise ValueError("equal_pivot_atr_tolerance")
+        channel["equal_pivot_atr_tolerance"] = tolerance
+        raw_lookback = channel.get("max_lookback_bars")
+        if raw_lookback in (None, "", "None"):
+            channel["max_lookback_bars"] = None
+        elif isinstance(raw_lookback, bool) or str(raw_lookback) != str(int(raw_lookback)) or int(raw_lookback) < 1:
+            raise ValueError("max_lookback_bars")
+        else:
+            channel["max_lookback_bars"] = int(raw_lookback)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid channel parameter: {exc}") from exc
     channel.setdefault("view_mode", "CURRENT")
     if channel["view_mode"] not in ("CURRENT", "HISTORICAL"):
         raise ValueError("channel.view_mode must be CURRENT or HISTORICAL")
@@ -85,12 +99,15 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     zz = cfg["zigzag"]
     ch = cfg["channel"]
     pivots = calculate_zigzag(candles, zz["deviation"], zz["min_bars_between_pivots"], zz["deviation_mode"], zz["atr_period"], zz["depth"])
-    versions, history = build_channel_state(candles, pivots, ch["high_pivots_count"], ch["low_pivots_count"])
-    label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_atr{zz['atr_period']}_spacing{zz['min_bars_between_pivots']}_depth{zz['depth']}_h{ch['high_pivots_count']}_l{ch['low_pivots_count']}_{ch['view_mode']}"
+    versions, history = build_channel_state(candles, pivots, ch["min_high_pivots"], ch["min_low_pivots"], ch["max_structure_violations"], ch["equal_pivot_atr_tolerance"], ch["max_lookback_bars"], zz["atr_period"])
+    classified = classify_pivots(candles, pivots, zz["atr_period"], ch["equal_pivot_atr_tolerance"])
+    label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_atr{zz['atr_period']}_spacing{zz['min_bars_between_pivots']}_depth{zz['depth']}_minh{ch['min_high_pivots']}_minl{ch['min_low_pivots']}_v{ch['max_structure_violations']}_eq{ch['equal_pivot_atr_tolerance']:g}_look{ch['max_lookback_bars']}_{ch['view_mode']}"
     out = Path(data["results_dir"]) / "charts" / label
     out.mkdir(parents=True, exist_ok=True)
     pivot_path = out / "pivots.csv"
     pivots.to_csv(pivot_path, index=False)
+    classified_path = out / "classified_pivots.csv"
+    classified.to_csv(classified_path, index=False)
     history_path = out / "channel_history.csv"
     history.to_csv(history_path, index=False)
     versions_path = out / "channel_versions.json"
@@ -106,10 +123,13 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
         for kind, color, marker in (("HIGH", "#aa3030", "v"), ("LOW", "#0b7259", "^")):
             points = pivots[pivots.kind == kind]
             ax.scatter(points["index"], points.price, c=color, marker=marker, s=35, label=f"Confirmed {kind}", zorder=3)
+        for pivot in classified.itertuples(index=False):
+            if pivot.classification:
+                ax.annotate(pivot.classification, (pivot.index, pivot.price), xytext=(0, 9 if pivot.kind == "HIGH" else -13), textcoords="offset points", ha="center", fontsize=7, color="#333333")
     plotted_upper, plotted_lower = [], []
-    shown_versions = versions[-1:] if ch["view_mode"] == "CURRENT" else versions
+    shown_versions = (versions[-1:] if versions and versions[-1].active_until_index == len(frame) else []) if ch["view_mode"] == "CURRENT" else versions
     for version in shown_versions:
-        start = min(p["index"] for p in version.high_pivots + version.low_pivots) if ch["view_mode"] == "CURRENT" else version.formed_index
+        start = version.structure_start_index if ch["view_mode"] == "CURRENT" else version.formed_index
         end = len(frame) if ch["view_mode"] == "CURRENT" else version.active_until_index
         indices = np.arange(start, end)
         if not len(indices):
@@ -124,9 +144,12 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
         ax.plot(indices, upper, color="#9a2cbb", linewidth=1.6, label="Upper regression" if version is shown_versions[0] else None)
         ax.plot(indices, lower, color="#1865ba", linewidth=1.6, label="Lower regression" if version is shown_versions[0] else None)
         ax.fill_between(indices, lower, upper, where=valid, color="#748de1", alpha=0.12)
-    if versions:
-        version = versions[-1]
-        ax.text(0.45, 0.98, f"HIGH k={version.k_high:.4f}, R²={version.r2_high:.3f}\nLOW  k={version.k_low:.4f}, R²={version.r2_low:.3f}", transform=ax.transAxes, va="top", bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
+    if shown_versions:
+        version = shown_versions[-1]
+        used = version.high_pivots + version.low_pivots
+        ax.scatter([p["index"] for p in used], [p["price"] for p in used], s=85, facecolors="none", edgecolors="#111111", linewidths=1.0, label="Regression pivots", zorder=4)
+        ax.axvline(version.structure_start_index, color="#555555", linestyle="--", linewidth=0.8, label="Structure start")
+        ax.text(0.45, 0.98, f"{version.direction} · HIGH n={version.high_pivots_count}, R²={version.r2_high:.3f}\nLOW n={version.low_pivots_count}, R²={version.r2_low:.3f}", transform=ax.transAxes, va="top", bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
     ticks = np.unique(np.linspace(0, len(frame) - 1, min(9, len(frame)), dtype=int))
     ax.set_xticks(ticks, [str(pd.Timestamp(frame.timestamp.iloc[i]).strftime("%Y-%m-%d %H:%M")) for i in ticks], rotation=30, ha="right")
     # Matplotlib does not reliably include candle patches in autoscaling.
@@ -152,9 +175,12 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     plt.close(fig)
     summary = {"instrument": data["instrument"], "timeframe": data["timeframe"], "start_date": data["start_date"], "end_date": data["end_date"],
                "deviation_mode": zz["deviation_mode"], "deviation": zz["deviation"], "atr_period": zz["atr_period"], "min_bars_between_pivots": zz["min_bars_between_pivots"], "depth": zz["depth"],
-               "high_pivots_count": ch["high_pivots_count"], "low_pivots_count": ch["low_pivots_count"], "view_mode": ch["view_mode"], "channel_versions": len(versions),
+               "min_high_pivots": ch["min_high_pivots"], "min_low_pivots": ch["min_low_pivots"], "max_structure_violations": ch["max_structure_violations"],
+               "equal_pivot_atr_tolerance": ch["equal_pivot_atr_tolerance"], "max_lookback_bars": ch["max_lookback_bars"],
+               "view_mode": ch["view_mode"], "channel_versions": len(versions), "direction": shown_versions[-1].direction if shown_versions else None,
                "candles": len(candles), "gaps": report_gaps(candles, data["timeframe"]), "confirmed_pivots": len(pivots),
-               "valid_channel_bars": int(history.valid.sum()), "data_csv": str(csv_path), "pivot_csv": str(pivot_path), "channel_csv": str(history_path), "versions_json": str(versions_path), "chart_png": str(chart_path)}
+               "valid_channel_bars": int(history.valid.sum()), "data_csv": str(csv_path), "pivot_csv": str(pivot_path), "classified_csv": str(classified_path),
+               "channel_csv": str(history_path), "versions_json": str(versions_path), "chart_png": str(chart_path)}
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (out / "config_used.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return summary

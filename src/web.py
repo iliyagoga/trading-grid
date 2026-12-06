@@ -22,12 +22,15 @@ PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name=
 <label>ZigZag · depth, свечей<input type="number" min="1" step="1" name="depth" value="{{cfg.zigzag.depth}}" required></label>
 <label>ZigZag · период ATR<input type="number" min="1" step="1" name="atr_period" value="{{cfg.zigzag.atr_period}}" required></label>
 <label>ZigZag · свечей между экстремумами<input type="number" min="1" step="1" name="min_bars_between_pivots" value="{{cfg.zigzag.min_bars_between_pivots}}" required></label>
-<label>Максимумов для регрессии<input type="number" min="3" step="1" name="high_pivots_count" value="{{cfg.channel.high_pivots_count}}" required></label>
-<label>Минимумов для регрессии<input type="number" min="3" step="1" name="low_pivots_count" value="{{cfg.channel.low_pivots_count}}" required></label>
+<label>Минимум максимумов<input type="number" min="3" step="1" name="min_high_pivots" value="{{cfg.channel.min_high_pivots}}" required></label>
+<label>Минимум минимумов<input type="number" min="3" step="1" name="min_low_pivots" value="{{cfg.channel.min_low_pivots}}" required></label>
+<label>Допустимых нарушений структуры<input type="number" min="0" step="1" name="max_structure_violations" value="{{cfg.channel.max_structure_violations}}" required></label>
+<label>Допуск равенства, ATR<input type="number" min="0" step="0.01" name="equal_pivot_atr_tolerance" value="{{cfg.channel.equal_pivot_atr_tolerance}}" required></label>
+<label>Макс. глубина истории, свечей (пусто — без лимита)<input type="number" min="1" step="1" name="max_lookback_bars" value="{{cfg.channel.max_lookback_bars if cfg.channel.max_lookback_bars is not none else ''}}"></label>
 <label>Отображение канала<select name="view_mode"><option value="CURRENT" {% if cfg.channel.view_mode=='CURRENT' %}selected{% endif %}>CURRENT — последняя версия</option><option value="HISTORICAL" {% if cfg.channel.view_mode=='HISTORICAL' %}selected{% endif %}>HISTORICAL — история версий</option></select></label></div>
 <button name="action" value="download">Загрузить CSV</button><button class="secondary" name="action" value="calculate">Рассчитать и построить график</button></form>
 {% if message %}<p class="msg {% if error %}error{% endif %}">{{message}}{% if csv_link %} <a href="{{csv_link}}">Скачать CSV</a>{% endif %}</p>{% endif %}
-<h2>Построенные графики</h2>{% if charts %}{% for chart in charts %}<article class="card"><h3>{{chart.instrument}} · {{chart.timeframe}} · {{chart.start_date}} — {{chart.end_date}}</h3><small>{{chart.deviation_mode|default('percent')}} {{chart.deviation|default(chart.reversal_pct)}} · {{chart.view_mode|default('старый')}} · свечей: {{chart.candles}} · точек: {{chart.confirmed_pivots}} · версий канала: {{chart.channel_versions|default(0)}}</small><p><a href="{{chart.data_url}}">Данные CSV</a> · <a href="{{chart.pivot_url}}">Точки ZigZag CSV</a>{% if chart.channel_url %} · <a href="{{chart.channel_url}}">История канала CSV</a>{% endif %}{% if chart.versions_url %} · <a href="{{chart.versions_url}}">Версии канала JSON</a>{% endif %} · <a href="{{chart.image_url}}">PNG</a></p><img class="chart" src="{{chart.image_url}}" alt="График {{chart.instrument}}"></article>{% endfor %}{% else %}<p>Пока нет графиков. Нажмите «Рассчитать и построить график».</p>{% endif %}
+<h2>Построенные графики</h2>{% if charts %}{% for chart in charts %}<article class="card"><h3>{{chart.instrument}} · {{chart.timeframe}} · {{chart.start_date}} — {{chart.end_date}}</h3><small>{{chart.deviation_mode|default('percent')}} {{chart.deviation|default(chart.reversal_pct)}} · {{chart.view_mode|default('старый')}} · {{chart.direction|default('', true)}} · свечей: {{chart.candles}} · точек: {{chart.confirmed_pivots}} · версий канала: {{chart.channel_versions|default(0)}}</small><p><a href="{{chart.data_url}}">Данные CSV</a> · <a href="{{chart.pivot_url}}">Точки ZigZag CSV</a>{% if chart.classified_url %} · <a href="{{chart.classified_url}}">Структура CSV</a>{% endif %}{% if chart.channel_url %} · <a href="{{chart.channel_url}}">История канала CSV</a>{% endif %}{% if chart.versions_url %} · <a href="{{chart.versions_url}}">Версии канала JSON</a>{% endif %} · <a href="{{chart.image_url}}">PNG</a></p><img class="chart" src="{{chart.image_url}}" alt="График {{chart.instrument}}"></article>{% endfor %}{% else %}<p>Пока нет графиков. Нажмите «Рассчитать и построить график».</p>{% endif %}
 </main></body></html>"""
 
 
@@ -49,7 +52,7 @@ def create_app(base_cfg: dict) -> Flask:
                 cfg["zigzag"]["deviation_mode"] = request.form["deviation_mode"]
                 for field in ("deviation", "atr_period", "min_bars_between_pivots", "depth"):
                     cfg["zigzag"][field] = request.form[field]
-                for field in ("high_pivots_count", "low_pivots_count"):
+                for field in ("min_high_pivots", "min_low_pivots", "max_structure_violations", "equal_pivot_atr_tolerance", "max_lookback_bars"):
                     cfg["channel"][field] = request.form[field]
                 cfg["channel"]["view_mode"] = request.form["view_mode"]
                 validate_chart_config(cfg)
@@ -73,6 +76,8 @@ def create_app(base_cfg: dict) -> Flask:
                 folder = summary_path.parent.name
                 chart["image_url"] = url_for("chart_file", filename=f"{folder}/chart.png", v=int((summary_path.parent / "chart.png").stat().st_mtime))
                 chart["pivot_url"] = url_for("chart_file", filename=f"{folder}/pivots.csv")
+                if chart.get("classified_csv"):
+                    chart["classified_url"] = url_for("chart_file", filename=f"{folder}/classified_pivots.csv")
                 if chart.get("channel_csv"):
                     chart["channel_url"] = url_for("chart_file", filename=f"{folder}/channel_history.csv")
                 if chart.get("versions_json"):

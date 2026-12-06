@@ -14,6 +14,9 @@ zigzag:
   depth: 1
 
 channel:
-  high_pivots_count: 3
-  low_pivots_count: 3
+  min_high_pivots: 3
+  min_low_pivots: 3
+  max_structure_violations: 1
+  equal_pivot_atr_tolerance: 0.2
+  max_lookback_bars: null
   view_mode: CURRENT
