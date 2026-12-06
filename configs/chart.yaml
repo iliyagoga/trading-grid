@@ -7,12 +7,13 @@ data:
   results_dir: results
 
 zigzag:
-  deviation_mode: ATR
-  deviation: 2.0
+  deviation_mode: percent
+  deviation: 5.0
   atr_period: 14
-  min_bars_between_pivots: 3
+  min_bars_between_pivots: 1
   depth: 1
 
 channel:
   high_pivots_count: 3
   low_pivots_count: 3
+  view_mode: CURRENT

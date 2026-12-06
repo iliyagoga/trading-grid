@@ -10,8 +10,8 @@ PIVOT_COLUMNS = ["pivot_time", "confirmed_at", "kind", "price", "index", "confir
 def calculate_zigzag(
     candles: pd.DataFrame,
     deviation: float,
-    min_bars_between_pivots: int = 3,
-    deviation_mode: str = "ATR",
+    min_bars_between_pivots: int = 1,
+    deviation_mode: str = "percent",
     atr_period: int = 14,
     depth: int = 1,
 ) -> pd.DataFrame:
@@ -41,7 +41,7 @@ def calculate_zigzag(
         tr = pd.concat([highs - lows, (highs - previous).abs(), (lows - previous).abs()], axis=1).max(axis=1)
         atr = tr.rolling(atr_period, min_periods=atr_period).mean().to_numpy()
     pivots: list[dict] = []
-    high, low = float(bar_highs[0]), float(bar_lows[0])
+    high = low = float(prices[0])
     high_i = low_i = 0
     direction = 0
 
@@ -53,15 +53,15 @@ def calculate_zigzag(
 
     def add(kind: str, j: int, i: int) -> None:
         pivots.append({"pivot_time": times.iloc[j], "confirmed_at": times.iloc[i], "kind": kind,
-                       "price": float(bar_highs[j] if kind == "HIGH" else bar_lows[j]), "index": j, "confirmed_index": i})
+                       "price": float(prices[j]), "index": j, "confirmed_index": i})
 
     for i in range(1, len(prices)):
         price = float(prices[i])
         if direction == 0:
-            if bar_highs[i] > high:
-                high, high_i = bar_highs[i], i
-            if bar_lows[i] < low:
-                low, low_i = bar_lows[i], i
+            if price > high:
+                high, high_i = price, i
+            if price < low:
+                low, low_i = price, i
             if low_i < high_i and i - low_i >= depth and enough(low, price, i, False):
                 add("LOW", low_i, i)
                 direction = 1
@@ -69,17 +69,17 @@ def calculate_zigzag(
                 add("HIGH", high_i, i)
                 direction = -1
         elif direction == 1:
-            if bar_highs[i] >= high:
-                high, high_i = bar_highs[i], i
+            if price >= high:
+                high, high_i = price, i
             elif i - high_i >= depth and high_i - pivots[-1]["index"] >= min_bars_between_pivots and enough(high, price, i, True):
                 add("HIGH", high_i, i)
                 direction = -1
-                low, low_i = bar_lows[i], i
+                low, low_i = price, i
         else:
-            if bar_lows[i] <= low:
-                low, low_i = bar_lows[i], i
+            if price <= low:
+                low, low_i = price, i
             elif i - low_i >= depth and low_i - pivots[-1]["index"] >= min_bars_between_pivots and enough(low, price, i, False):
                 add("LOW", low_i, i)
                 direction = 1
-                high, high_i = bar_highs[i], i
+                high, high_i = price, i
     return pd.DataFrame(pivots, columns=PIVOT_COLUMNS)

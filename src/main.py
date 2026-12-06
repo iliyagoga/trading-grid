@@ -321,6 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--depth", type=int)
     parser.add_argument("--high-pivots-count", type=int)
     parser.add_argument("--low-pivots-count", type=int)
+    parser.add_argument("--channel-view", choices=["CURRENT", "HISTORICAL"])
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args(argv)
@@ -341,6 +342,8 @@ def main(argv: list[str] | None = None) -> int:
             value = getattr(args, field)
             if value is not None:
                 cfg["channel"][field] = value
+        if args.channel_view is not None:
+            cfg["channel"]["view_mode"] = args.channel_view
         validate_chart_config(cfg)
         if args.command == "chart":
             print(json.dumps(create_chart(cfg), indent=2, ensure_ascii=False))
