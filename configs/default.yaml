@@ -13,9 +13,12 @@ trading:
   order_notional: 25
 
 grid:
+  analysis_timeframe: 5m
+  lookback_hours: 24
   lookback_candles: 288
   grid_count: 10
-  cooldown_candles: 12
+  boundary_extension_pct: 0
+  cooldown_minutes: 12
 
 backtest:
   maker_fee: 0.0002
@@ -24,3 +27,15 @@ backtest:
   funding_enabled: true
   funding_missing_policy: zero_with_warning
   execution_models: [high_first, low_first, conservative]
+
+research:
+  lookback_hours: [6, 12, 24, 48, 72, 168]
+  grid_counts: [5, 10, 15, 20, 30]
+  boundary_extension_pct: [0, 10, 20, 30]
+  cooldown_minutes: [0, 15, 30, 60, 120]
+  analysis_timeframes: [5m, 15m, 1h]
+  monthly_candidates:
+    BTC-USDT-SWAP:
+      boundary_extension_pct: 20
+    ETH-USDT-SWAP:
+      lookback_hours: 48

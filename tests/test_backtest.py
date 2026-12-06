@@ -106,6 +106,24 @@ def test_gap_breakout_does_not_fill_new_entries_after_boundary_exit():
     assert all(t["entry_time"] != one.timestamp.iloc[1] for t in result["trades"])
 
 
+def test_report_metrics_include_grid_breakout_funding_and_trade_counts():
+    one = bars([(105, 106, 99, 102), (102, 111, 95, 106), (106, 109, 101, 105)])
+    result = Backtester(cfg(), InstrumentSpec("TEST", 1, "BTC", .001, .001, .1), "high_first").run(history(), one)
+    for key in ("grid_pnl", "grid_gross_pnl", "breakout_pnl", "breakout_loss_total", "fees_total", "funding_total", "avg_cycle_hours", "avg_profitable_grid_trades_before_breakout", "win_rate_cycles_pct"):
+        assert key in result
+
+
+def test_reinvestment_scales_next_cycle_order_after_realized_gain():
+    config = cfg()
+    config["trading"]["reinvest"] = True
+    one = bars([(105, 106, 99, 102), (102, 112, 100, 108), (105, 106, 99, 102)])
+    engine = Backtester(config, InstrumentSpec("TEST", 1, "BTC", .001, .001, .1), "high_first")
+    result = engine.run(history(), one)
+    assert result["reinvest"] is True
+    assert len(engine.cycle_notionals) >= 2
+    assert engine.cycle_notionals[1] > engine.cycle_notionals[0]
+
+
 def test_contract_quantity_rounds_to_lot_size():
     spec = InstrumentSpec("TEST", .01, "BTC", .1, .1, .1)
     assert spec.contracts(25, 100) == pytest.approx(25.0)

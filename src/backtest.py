@@ -19,14 +19,22 @@ class Backtester:
         self.initial = float(cfg["trading"]["initial_capital"])
         self.capital = self.initial
         self.leverage = float(cfg["trading"]["leverage"])
-        self.notional = float(cfg["trading"]["order_notional"])
+        self.base_notional = float(cfg["trading"]["order_notional"])
+        self.notional = self.base_notional
+        self.reinvest = bool(cfg["trading"].get("reinvest", False))
+        self.cycle_notionals: list[float] = []
         self.maker = float(cfg["backtest"]["maker_fee"])
         self.taker = float(cfg["backtest"]["taker_fee"])
         self.slippage = float(cfg["backtest"]["slippage_pct"]) / 100
         self.funding_enabled = bool(cfg["backtest"].get("funding_enabled", True))
-        self.lookback = int(cfg["grid"]["lookback_candles"])
+        self.analysis_timeframe = str(cfg["grid"].get("analysis_timeframe", cfg.get("data", {}).get("timeframe", "5m")))
+        self.analysis_minutes = {"5m": 5, "15m": 15, "1h": 60}[self.analysis_timeframe]
+        legacy_lookback = int(cfg["grid"].get("lookback_candles", 288))
+        self.lookback_hours = float(cfg["grid"].get("lookback_hours", legacy_lookback * self.analysis_minutes / 60))
+        self.lookback = max(1, round(self.lookback_hours * 60 / self.analysis_minutes))
         self.grid_count = int(cfg["grid"]["grid_count"])
-        self.cooldown = int(cfg["grid"]["cooldown_candles"])
+        self.cooldown = int(cfg["grid"].get("cooldown_minutes", cfg["grid"].get("cooldown_candles", 0)))
+        self.boundary_extension_pct = float(cfg["grid"].get("boundary_extension_pct", 0))
         self.positions: dict[int, Position] = {}
         self.entry_orders: dict[int, Order] = {}
         self.exit_orders: dict[int, Order] = {}
@@ -38,8 +46,11 @@ class Backtester:
         self.realized_cycle = 0.0
         self.fees = 0.0
         self.funding_total = 0.0
+        self.funding_ledger: list[dict] = []
         self.grid_pnl = 0.0
         self.breakout_pnl = 0.0
+        self.grid_gross_pnl = 0.0
+        self.breakout_gross_pnl = 0.0
         self.max_positions = 0
         self.max_utilization = 0.0
         self.breakouts = defaultdict(int)
@@ -106,6 +117,7 @@ class Backtester:
             self.fees += fee
             net = pnl - pos.entry_fee + pos.funding
             self.grid_pnl += pnl - pos.entry_fee + pos.funding
+            self.grid_gross_pnl += gross
             self.current.pnl += pnl - pos.entry_fee + pos.funding
             self.current.trades += 1
             self.trades.append({"cycle_id": pos.cycle_id, "position_id": pos.position_id, "side": pos.side, "entry_time": pos.entry_time, "exit_time": timestamp, "entry_level": pos.entry_level, "entry_price": pos.entry_price, "exit_price": raw_price, "contracts": pos.qty, "gross_pnl": gross, "entry_fee": pos.entry_fee, "exit_fee": fee, "funding": pos.funding, "net_pnl": net, "exit_type": "grid"})
@@ -142,6 +154,7 @@ class Backtester:
             self.fees += fee
             self.funding_total += 0
             self.breakout_pnl += gross - fee - pos.entry_fee + pos.funding
+            self.breakout_gross_pnl += gross
             self.current.pnl += gross - fee - pos.entry_fee + pos.funding
             self.current.trades += 1
             self.trades.append({"cycle_id": pos.cycle_id, "position_id": pos.position_id, "side": pos.side, "entry_time": pos.entry_time, "exit_time": timestamp, "entry_level": pos.entry_level, "entry_price": pos.entry_price, "exit_price": px, "contracts": pos.qty, "gross_pnl": gross, "entry_fee": pos.entry_fee, "exit_fee": fee, "funding": pos.funding, "net_pnl": net, "exit_type": "breakout"})
@@ -218,7 +231,6 @@ class Backtester:
             raise ValueError("Both 5m and 1m candle data are required")
         five["timestamp"] = pd.to_datetime(five.timestamp, utc=True)
         one["timestamp"] = pd.to_datetime(one.timestamp, utc=True)
-        five_close = five.set_index("timestamp", drop=False)
         funding_lookup = {}
         if funding is not None and not funding.empty:
             funding = funding.copy(); funding["timestamp"] = pd.to_datetime(funding.timestamp, utc=True)
@@ -240,11 +252,14 @@ class Backtester:
                     self.capital -= amount
                     p.funding -= amount
                     self.funding_total -= amount
+                    self.funding_ledger.append({"timestamp": ts, "amount": -amount})
                 funded.add(ts)
             if self.current is None and (cooldown_until is None or ts >= cooldown_until):
-                history = five[five.timestamp < ts].tail(self.lookback)
+                history = five[five.timestamp + pd.Timedelta(self.analysis_minutes, unit="min") <= ts].tail(self.lookback)
                 if len(history) == self.lookback:
-                    lower, upper, step, levels = build_grid(history, self.lookback, self.grid_count)
+                    if self.reinvest:
+                        self.notional = self.base_notional * max(self.capital, 0) / self.initial
+                    lower, upper, step, levels = build_grid(history, self.lookback, self.grid_count, self.boundary_extension_pct)
                     tick = self.spec.tick_sz
                     levels = [round(round(level / tick) * tick, 12) for level in levels]
                     if any(b <= a for a, b in zip(levels, levels[1:])):
@@ -254,6 +269,7 @@ class Backtester:
                     step = (upper - lower) / self.grid_count
                     qty = self._qty(price_open)
                     if qty and profitable_step(step, price_open, self._base_qty(qty, price_open), self.maker, self.slippage):
+                        self.cycle_notionals.append(self.notional)
                         cycle = Cycle(len(self.cycles) + 1, ts, lower, upper, step, levels)
                         self.cycles.append(cycle); self.current = cycle; self.realized_cycle = 0
                         for level in levels:
@@ -316,6 +332,22 @@ class Backtester:
             long_count = int((trades.side == "long").sum()); short_count = int((trades.side == "short").sum())
         cycles = pd.DataFrame([{"cycle_id": c.cycle_id, "start_time": c.start_time, "end_time": c.end_time, "lower": c.lower, "upper": c.upper, "step": c.step, "exit_reason": c.exit_reason, "pnl": c.pnl, "trade_count": c.trades} for c in self.cycles])
         cycle_win = float((cycles.pnl > 0).mean()) if not cycles.empty else 0.0
+        avg_cycle_hours = 0.0
+        if not cycles.empty and cycles.end_time.notna().any():
+            duration = pd.to_datetime(cycles.end_time, utc=True).sub(pd.to_datetime(cycles.start_time, utc=True)).dt.total_seconds() / 3600
+            avg_cycle_hours = float(duration.mean())
+        breakout_cycle_ids = cycles.loc[cycles.exit_reason.isin(["upper", "lower"]), "cycle_id"] if not cycles.empty else pd.Series(dtype=int)
+        if not trades.empty:
+            winning_grid = trades[(trades.exit_type == "grid") & (trades.net_pnl > 0)]
+            profitable_grid_trades_before_breakout = winning_grid[winning_grid.cycle_id.isin(breakout_cycle_ids)]
+            counts = profitable_grid_trades_before_breakout.groupby("cycle_id").size()
+            avg_winning_grid_trades_before_breakout = float(counts.reindex(breakout_cycle_ids, fill_value=0).mean()) if len(breakout_cycle_ids) else 0.0
+            forced = trades[trades.exit_type == "breakout"]
+            breakout_loss_total = float(forced.loc[forced.net_pnl < 0, "net_pnl"].sum())
+            breakout_profit_total = float(forced.loc[forced.net_pnl > 0, "net_pnl"].sum())
+            grid_wins_total = float(winning_grid.net_pnl.sum())
+        else:
+            avg_winning_grid_trades_before_breakout = breakout_loss_total = breakout_profit_total = grid_wins_total = 0.0
         if not eq.empty:
             eq["peak"] = eq.equity.cummax()
             eq["drawdown"] = eq.equity / eq.peak - 1
@@ -324,4 +356,4 @@ class Backtester:
             max_dd = float(eq.drawdown.min())
         else:
             max_dd = sharpe = 0.0
-        return {"initial_capital": self.initial, "final_capital": self.capital, "net_pnl": self.capital - self.initial, "return_pct": (self.capital / self.initial - 1) * 100, "gross_profit": gp, "gross_loss": gl, "profit_factor": pf, "max_drawdown_pct": max_dd * 100, "sharpe_daily": sharpe, "win_rate_trades_pct": win_rate * 100, "win_rate_cycles_pct": cycle_win * 100, "trade_count": len(trades), "long_trades": long_count, "short_trades": short_count, "cycle_count": len(self.cycles), "upper_breakouts": self.breakouts["upper"], "lower_breakouts": self.breakouts["lower"], "fees_total": self.fees, "funding_total": self.funding_total, "funding_records": getattr(self, "funding_records", 0), "funding_coverage_start": getattr(self, "funding_coverage_start", None), "funding_coverage_end": getattr(self, "funding_coverage_end", None), "grid_pnl": self.grid_pnl, "breakout_pnl": self.breakout_pnl, "avg_cycle_hours": float(pd.to_datetime(cycles.end_time, utc=True).sub(pd.to_datetime(cycles.start_time, utc=True)).dt.total_seconds().mean() / 3600) if not cycles.empty and cycles.end_time.notna().any() else 0.0, "max_open_positions": self.max_positions, "max_capital_utilization_pct": self.max_utilization * 100, "trades": self.trades, "cycles": cycles.to_dict("records"), "equity": self.equity_rows}
+        return {"initial_capital": self.initial, "final_capital": self.capital, "net_pnl": self.capital - self.initial, "return_pct": (self.capital / self.initial - 1) * 100, "gross_profit": gp, "gross_loss": gl, "profit_factor": pf, "max_drawdown_pct": max_dd * 100, "sharpe_daily": sharpe, "win_rate_trades_pct": win_rate * 100, "win_rate_cycles_pct": cycle_win * 100, "trade_count": len(trades), "long_trades": long_count, "short_trades": short_count, "cycle_count": len(self.cycles), "upper_breakouts": self.breakouts["upper"], "lower_breakouts": self.breakouts["lower"], "fees_total": self.fees, "funding_total": self.funding_total, "funding_records": getattr(self, "funding_records", 0), "funding_coverage_start": getattr(self, "funding_coverage_start", None), "funding_coverage_end": getattr(self, "funding_coverage_end", None), "grid_pnl": self.grid_pnl, "grid_gross_pnl": self.grid_gross_pnl, "grid_wins_total": grid_wins_total, "breakout_pnl": self.breakout_pnl, "breakout_gross_pnl": self.breakout_gross_pnl, "breakout_loss_total": breakout_loss_total, "breakout_profit_total": breakout_profit_total, "avg_profitable_grid_trades_before_breakout": avg_winning_grid_trades_before_breakout, "avg_cycle_hours": avg_cycle_hours, "avg_cycle_minutes": avg_cycle_hours * 60, "max_open_positions": self.max_positions, "max_capital_utilization_pct": self.max_utilization * 100, "analysis_timeframe": self.analysis_timeframe, "lookback_hours": self.lookback_hours, "grid_count": self.grid_count, "boundary_extension_pct": self.boundary_extension_pct, "cooldown_minutes": self.cooldown, "reinvest": self.reinvest, "first_cycle_order_notional": self.cycle_notionals[0] if self.cycle_notionals else 0.0, "last_cycle_order_notional": self.cycle_notionals[-1] if self.cycle_notionals else 0.0, "trades": self.trades, "cycles": cycles.to_dict("records"), "equity": self.equity_rows}

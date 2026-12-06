@@ -10,6 +10,9 @@ Docker is the supported runtime; Python 3.13 is installed in the image. From the
 docker compose build
 docker compose run --rm backtest download
 docker compose run --rm backtest run
+docker compose run --rm backtest study
+docker compose run --rm backtest monthly --months 3
+docker compose run --rm backtest compound --months 6
 docker compose run --rm backtest test
 ```
 
@@ -19,6 +22,7 @@ Use a different YAML file or instrument/model with:
 docker compose run --rm backtest download --config /app/configs/default.yaml --instrument ETH-USDT-SWAP
 docker compose run --rm backtest run --config /app/configs/default.yaml --instrument ETH-USDT-SWAP
 docker compose run --rm backtest run --config /app/configs/default.yaml --instrument BTC-USDT-SWAP --model low_first
+docker compose run --rm backtest study --config /app/configs/default.yaml --instrument BTC-USDT-SWAP --factor lookback_hours
 ```
 
 `download` also runs automatically when required cache files are missing. Compose persists `data/`, `results/`, and `configs/` on the host. A run writes per-instrument/per-model folders under `results/`, plus a comparison JSON/CSV.
@@ -41,7 +45,13 @@ Because OHLC data lacks trade-level sequencing, intrabar order is ambiguous. Res
 
 ## Outputs
 
-Each model directory includes `summary.json`, `trades.csv`, `grid_cycles.csv`, `equity.csv`, `config_used.yaml`, and PNG charts for equity, drawdown, price/grid/fills, cumulative PnL, and cycle PnL distribution. Summary metrics separate in-grid realized PnL from forced breakout liquidation PnL and include capital, fees, funding, drawdown, daily Sharpe, trade/cycle win rates, counts, cycle duration, position count, and capital utilization.
+Each model directory includes `summary.json`, `trades.csv`, `grid_cycles.csv`, `equity.csv`, `config_used.yaml`, and PNG charts for equity, drawdown, price/grid/fills, cumulative PnL, and cycle PnL distribution. Summary metrics separate gross and net in-grid PnL from forced breakout liquidation PnL, including the total negative forced-close PnL, fees, funding, average grid duration, mean count of profitable in-grid closes per breakout cycle, cycle win rate, and the other standard backtest metrics.
+
+`study` runs an initial one-factor-at-a-time parameter sensitivity matrix. It varies the configured lookback hours, interval count, boundary extension percentage, cooldown minutes, and analysis timeframe independently from the baseline; all execution-path models are included. Results go to `results/<instrument>/parameter_study/parameter_study.csv` and `.json`; `parameter_study_summary.csv` groups each setting and shows mean/min/max across the three execution models. `study_design.json` describes the baseline and method. Use `--factor` or `--model` to limit the run. The matrix is a sensitivity study, not a jointly optimized parameter search.
+
+`monthly --months 3` runs January, February, and March 2025 independently with fresh initial capital each month, then runs the full three-month period continuously with capital carried between months. It compares the baseline against the January research candidate configured per instrument in `research.monthly_candidates`, using all three execution models. Detailed, model-aggregated, and continuous-period CSV files are written under `results/<instrument>/monthly_2025-01_to_2025-03*.csv`.
+
+`compound --months 6` runs January through June 2025 continuously. Reinvestment scales each new cycle's target order notional by current realized capital / initial capital; the target remains fixed within the cycle and the exchange lot size still rounds the actual contract count. Monthly returns are calculated from month-end marked equity without closing positions at month boundaries. Monthly trade PnL is attributed to the exit month; fees and funding are attributed to their actual event month, so these components need not add to a month's equity change when a position crosses a month boundary. It writes monthly equity, trade metrics, and overall strategy metrics to `results/<instrument>/compound_2025-01_to_2025-06*.csv`.
 
 ## Data source and known limits
 

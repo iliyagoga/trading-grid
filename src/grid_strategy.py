@@ -5,13 +5,17 @@ import pandas as pd
 from .models import Order
 
 
-def build_grid(candles: pd.DataFrame, lookback: int, count: int) -> tuple[float, float, float, list[float]]:
+def build_grid(candles: pd.DataFrame, lookback: int, count: int, extension_pct: float = 0.0) -> tuple[float, float, float, list[float]]:
     if len(candles) < lookback:
         raise ValueError(f"Need {lookback} closed candles, received {len(candles)}")
     window = candles.iloc[-lookback:]
     lower, upper = float(window["low"].min()), float(window["high"].max())
     if upper <= lower:
         raise ValueError("Grid range must have positive width")
+    width = upper - lower
+    extension = width * extension_pct / 100
+    lower -= extension
+    upper += extension
     step = (upper - lower) / count
     return lower, upper, step, [lower + step * i for i in range(count + 1)]
 

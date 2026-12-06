@@ -24,3 +24,10 @@ def test_entry_orders_are_both_sides_of_market():
 def test_step_must_cover_round_trip_costs():
     assert profitable_step(1, 100, 1, .0002, .02)
     assert not profitable_step(.01, 100, 1, .0002, .02)
+
+
+def test_boundary_extension_expands_by_percentage_of_original_range():
+    candles = pd.DataFrame({"low": [10, 10], "high": [20, 20]})
+    low, high, step, levels = build_grid(candles, 2, 2, extension_pct=10)
+    assert (low, high, step) == (9, 21, 6)
+    assert levels == [9, 15, 21]

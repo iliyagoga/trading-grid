@@ -160,7 +160,21 @@ def load_or_fetch(inst_id: str, bar: str, start: str, end: str, cache_dir: str |
         df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
         if not df.empty:
             return df.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
-    df = fetch_candles(inst_id, bar, start, end)
+    prefix = f"{inst_id}_{bar}_{start}_"
+    older = []
+    for candidate in p.parent.glob(f"{prefix}*.csv"):
+        candidate_end = candidate.stem.removeprefix(prefix)
+        if start < candidate_end < end:
+            older.append((candidate_end, candidate))
+    if older:
+        old_end, old_path = max(older)
+        old = pd.read_csv(old_path, parse_dates=["timestamp"])
+        newer = fetch_candles(inst_id, bar, old_end, end)
+        df = pd.concat([old, newer], ignore_index=True)
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+        df = df.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)
+    else:
+        df = fetch_candles(inst_id, bar, start, end)
     p.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(p, index=False)
     return df
