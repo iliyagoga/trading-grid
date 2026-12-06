@@ -94,6 +94,6 @@ def test_small_parameter_comparison_writes_csv(tmp_path):
                                  "channel": {"evaluation_horizon": 2, "equal_pivot_atr_tolerance": 0}})
     path = tmp_path / "comparison.csv"
     result = compare_channels(candles(prices), cfg, path, deviations=(2,), depths=(1,), decays=(1,), violations=(1,))
-    assert len(result) == 1
+    assert len(result) == 2
     assert path.exists()
-    assert set(result.regression_mode) == {"WLS"}
+    assert set(result.regression_mode) == {"WLS", "STABLE_WLS"}

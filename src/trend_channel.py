@@ -7,6 +7,7 @@ import math
 import numpy as np
 import pandas as pd
 from .regression_zones import geometry, interaction, residual_width, zone_half_width, ZONE_MODES, RESIDUAL_METRICS, TOUCH_MODES
+from .stable_regression import stable_fit
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,12 @@ class ChannelVersion:
     pivots_outside_zones: int = 0
     mean_zone_width_atr: float | None = None
     observed_zone_metrics: dict | None = None
+    stability_high: dict | None = None
+    stability_low: dict | None = None
+    baseline_high: dict | None = None
+    baseline_low: dict | None = None
+    data_loss_high: float | None = None
+    data_loss_low: float | None = None
 
     def as_record(self) -> dict:
         record = asdict(self)
@@ -142,7 +149,8 @@ def fit_regression(pivots: list[dict], decay: float = 0.9) -> dict:
     r2 = None if len(x) == 2 else (1 - sse / unweighted_total if unweighted_total > 1e-12 else (1.0 if sse < 1e-12 else 0.0))
     weighted_r2 = None if len(x) == 2 else (1 - weighted_sse / weighted_total if weighted_total > 1e-12 else (1.0 if weighted_sse < 1e-12 else 0.0))
     return {"slope": slope, "intercept": intercept, "r2": r2, "weighted_r2": weighted_r2,
-            "rmse": math.sqrt(sse / len(x)), "count": len(x), "weights": weights.tolist()}
+            "rmse": math.sqrt(sse / len(x)), "count": len(x), "weights": weights.tolist(),
+            "data_loss": weighted_sse / float(weights.sum())}
 
 
 def _pivot_record(pivot: dict) -> dict:
@@ -188,13 +196,20 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
                         forming_min_high_pivots: int = 2, forming_min_low_pivots: int = 2,
                         zone_mode: str = "HYBRID", zone_atr_multiplier: float = 0.25,
                         residual_metric: str = "MEDIAN_ABS", residual_scale: float = 1.0,
-                        touch_mode: str = "wick_touch", breakout_atr_tolerance: float = 0.2) -> tuple[list[ChannelVersion], pd.DataFrame]:
+                        touch_mode: str = "wick_touch", breakout_atr_tolerance: float = 0.2,
+                        regression_mode: str = "WLS", stability_lambda: float = 1.0,
+                        stability_anchor_count: int = 30, stability_anchor_weight_start: float = 2.0,
+                        stability_anchor_weight_end: float = 0.5, enable_geometry_constraints: bool = True,
+                        max_origin_shift_atr: float = 0.5, max_historical_shift_atr: float = 1.0,
+                        max_slope_change_atr: float | None = None) -> tuple[list[ChannelVersion], pd.DataFrame]:
     if min_high_pivots < 3 or min_low_pivots < 3 or forming_min_high_pivots < 2 or forming_min_low_pivots < 2 or forming_min_high_pivots > min_high_pivots or forming_min_low_pivots > min_low_pivots:
         raise ValueError("invalid forming/confirmed pivot counts")
     if max_structure_violations < 0 or (max_lookback_bars is not None and max_lookback_bars < 1) or not 0 < weight_decay <= 1:
         raise ValueError("invalid channel settings")
     if zone_mode not in ZONE_MODES or residual_metric not in RESIDUAL_METRICS or touch_mode not in TOUCH_MODES or any(not np.isfinite(x) or x < 0 for x in (zone_atr_multiplier, residual_scale, breakout_atr_tolerance)):
         raise ValueError("invalid zone settings")
+    if regression_mode not in ("WLS", "STABLE_WLS") or stability_anchor_count < 2 or any(not np.isfinite(x) or x < 0 for x in (stability_lambda, max_origin_shift_atr, max_historical_shift_atr)) or any(not np.isfinite(x) or x <= 0 for x in (stability_anchor_weight_start, stability_anchor_weight_end)) or (max_slope_change_atr is not None and (not np.isfinite(max_slope_change_atr) or max_slope_change_atr < 0)):
+        raise ValueError("invalid stable regression settings")
     ordered = candles.sort_values("timestamp").reset_index(drop=True)
     atr_values = _atr(ordered, atr_period)
     times = pd.to_datetime(ordered.timestamp, utc=True)
@@ -219,6 +234,7 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
             close_active(i)
             active_channel_id = None
         while cursor < len(events) and int(events[cursor]["confirmed_index"]) <= i:
+            previous_version = active
             confirmed.append(_pivot_record(events[cursor]))
             cursor += 1
             candidates = {direction: _structure_suffix(confirmed, direction, i, max_structure_violations, max_lookback_bars)
@@ -242,21 +258,37 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
             if len(highs) < forming_min_high_pivots or len(lows) < forming_min_low_pivots:
                 active_channel_id = None
                 continue
-            high_fit = fit_regression(highs, weight_decay)
-            low_fit = fit_regression(lows, weight_decay)
+            start_index = min(p["index"] for p in selected)
+            if previous_version is not None and previous_version.structure_start_index != start_index:
+                active_channel_id = None
+            previous_fit = previous_version if active_channel_id == getattr(previous_version, "channel_id", None) else None
             atr_now = float(atr_values[i])
+            baseline_high = fit_regression(highs, weight_decay)
+            baseline_low = fit_regression(lows, weight_decay)
+            if regression_mode == "STABLE_WLS" and previous_fit is not None:
+                high_fit = stable_fit(highs, weight_decay, (previous_fit.k_high, previous_fit.b_high), start_index,
+                                      previous_fit.formed_index, atr_now, stability_lambda, stability_anchor_count,
+                                      stability_anchor_weight_start, stability_anchor_weight_end, enable_geometry_constraints,
+                                      max_origin_shift_atr, max_historical_shift_atr, max_slope_change_atr)
+                low_fit = stable_fit(lows, weight_decay, (previous_fit.k_low, previous_fit.b_low), start_index,
+                                     previous_fit.formed_index, atr_now, stability_lambda, stability_anchor_count,
+                                     stability_anchor_weight_start, stability_anchor_weight_end, enable_geometry_constraints,
+                                     max_origin_shift_atr, max_historical_shift_atr, max_slope_change_atr)
+            else:
+                high_fit, low_fit = baseline_high, baseline_low
             upper_half = zone_half_width(zone_mode, atr_now, zone_atr_multiplier,
                                          residual_width(highs, high_fit["slope"], high_fit["intercept"], residual_metric), residual_scale)
             lower_half = zone_half_width(zone_mode, atr_now, zone_atr_multiplier,
                                          residual_width(lows, low_fit["slope"], low_fit["intercept"], residual_metric), residual_scale)
-            if high_fit["slope"] * i + high_fit["intercept"] - upper_half <= low_fit["slope"] * i + low_fit["intercept"] + lower_half:
+            gap_now = (high_fit["slope"] - low_fit["slope"]) * i + high_fit["intercept"] - low_fit["intercept"] - upper_half - lower_half
+            gap_start = (high_fit["slope"] - low_fit["slope"]) * start_index + high_fit["intercept"] - low_fit["intercept"] - upper_half - lower_half
+            if min(gap_now, gap_start) <= 0:
                 active_channel_id = None
                 continue
             if active_channel_id is None:
                 channel_sequence += 1
                 active_channel_id = channel_sequence
             state = "CONFIRMED" if len(highs) >= min_high_pivots and len(lows) >= min_low_pivots else "FORMING"
-            start_index = min(p["index"] for p in selected)
             high_inside = sum(abs(p["price"] - (high_fit["slope"] * p["index"] + high_fit["intercept"])) <= upper_half for p in highs)
             low_inside = sum(abs(p["price"] - (low_fit["slope"] * p["index"] + low_fit["intercept"])) <= lower_half for p in lows)
             width_atr = (upper_half + lower_half) / atr_now if np.isfinite(atr_now) and atr_now > 0 else None
@@ -265,11 +297,17 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
                                      high_fit["weights"], low_fit["weights"],
                                      high_fit["slope"], high_fit["intercept"], high_fit["r2"], high_fit["weighted_r2"], high_fit["rmse"], len(highs),
                                      low_fit["slope"], low_fit["intercept"], low_fit["r2"], low_fit["weighted_r2"], low_fit["rmse"], len(lows),
-                                     "WLS", weight_decay, None, upper_half, lower_half, zone_mode,
+                                     regression_mode, weight_decay, None, upper_half, lower_half, zone_mode,
                                      zone_atr_multiplier, residual_metric, residual_scale,
                                      atr_now if np.isfinite(atr_now) else None,
                                      100 * high_inside / len(highs), 100 * low_inside / len(lows),
-                                     len(highs) + len(lows) - high_inside - low_inside, width_atr)
+                                     len(highs) + len(lows) - high_inside - low_inside, width_atr,
+                                     None,
+                                     {k: v for k, v in high_fit.items() if k in ("data_loss", "stability_loss", "anchor_indices", "anchor_weights", "slope_change", "slope_change_atr", "origin_shift_atr", "end_shift_atr", "mean_historical_shift_atr", "max_historical_shift_atr")} if previous_fit is not None and regression_mode == "STABLE_WLS" else None,
+                                     {k: v for k, v in low_fit.items() if k in ("data_loss", "stability_loss", "anchor_indices", "anchor_weights", "slope_change", "slope_change_atr", "origin_shift_atr", "end_shift_atr", "mean_historical_shift_atr", "max_historical_shift_atr")} if previous_fit is not None and regression_mode == "STABLE_WLS" else None,
+                                     {"slope": baseline_high["slope"], "intercept": baseline_high["intercept"]},
+                                     {"slope": baseline_low["slope"], "intercept": baseline_low["intercept"]},
+                                     high_fit["data_loss"], low_fit["data_loss"])
             active = replace(version, crossing_index=crossing_index(version))
             versions.append(active)
         if active is None:

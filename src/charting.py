@@ -72,15 +72,21 @@ def validate_chart_config(cfg: dict) -> dict:
     try:
         if channel["forming_min_high_pivots"] > channel["confirmed_min_high_pivots"] or channel["forming_min_low_pivots"] > channel["confirmed_min_low_pivots"]:
             raise ValueError("forming minimum cannot exceed confirmed minimum")
-        if "regression_mode" in channel and str(channel.pop("regression_mode")).upper() != "WLS":
-            raise ValueError("Only weighted regression is supported")
+        channel["regression_mode"] = str(channel.get("regression_mode", "STABLE_WLS")).upper()
+        if channel["regression_mode"] not in ("WLS", "STABLE_WLS"):
+            raise ValueError("regression_mode must be WLS or STABLE_WLS")
+        anchor_count = channel.get("stability_anchor_count", 30)
+        if isinstance(anchor_count, bool) or str(anchor_count) != str(int(anchor_count)) or int(anchor_count) < 2:
+            raise ValueError("stability_anchor_count")
+        channel["stability_anchor_count"] = int(anchor_count)
         channel["zone_mode"] = str(channel.get("zone_mode", "HYBRID")).upper()
         channel["residual_metric"] = str(channel.get("residual_metric", "MEDIAN_ABS")).upper()
         channel["touch_mode"] = str(channel.get("touch_mode", "wick_touch"))
         if channel["zone_mode"] not in ZONE_MODES or channel["residual_metric"] not in RESIDUAL_METRICS or channel["touch_mode"] not in TOUCH_MODES:
             raise ValueError("zone_mode, residual_metric or touch_mode")
-        for key in ("show_zone_mid", "show_zone_inner", "show_zone_outer", "show_zone_fill", "show_zone_width_labels"):
-            raw = channel.get(key, True)
+        for key in ("show_zone_mid", "show_zone_inner", "show_zone_outer", "show_zone_fill", "show_zone_width_labels",
+                    "enable_geometry_constraints", "show_previous_version", "show_unstabilized_wls", "show_stability_anchors", "show_stability_metrics"):
+            raw = channel.get(key, key in ("show_zone_mid", "show_zone_inner", "show_zone_outer", "show_zone_fill", "show_zone_width_labels", "enable_geometry_constraints", "show_stability_metrics"))
             if isinstance(raw, str):
                 if raw.lower() not in ("true", "false", "on", "off", "1", "0"):
                     raise ValueError(key)
@@ -89,11 +95,22 @@ def validate_chart_config(cfg: dict) -> dict:
                 raise ValueError(key)
             channel[key] = raw
         for key, default in (("weight_decay", 0.9), ("touch_atr_tolerance", 0.25), ("breakout_atr_tolerance", 0.2),
-                             ("zone_atr_multiplier", 0.25), ("residual_scale", 1.0)):
+                             ("zone_atr_multiplier", 0.25), ("residual_scale", 1.0),
+                             ("stability_lambda", 1.0), ("stability_anchor_weight_start", 2.0),
+                             ("stability_anchor_weight_end", 0.5), ("max_origin_shift_atr", 0.5),
+                             ("max_historical_shift_atr", 1.0)):
             value = float(channel.get(key, default))
-            if not math.isfinite(value) or value < 0 or (key == "weight_decay" and not 0 < value <= 1):
+            if not math.isfinite(value) or value < 0 or (key == "weight_decay" and not 0 < value <= 1) or (key.startswith("stability_anchor_weight") and value <= 0):
                 raise ValueError(key)
             channel[key] = value
+        slope_limit = channel.get("max_slope_change_atr")
+        if slope_limit in (None, "", "None"):
+            channel["max_slope_change_atr"] = None
+        else:
+            slope_limit = float(slope_limit)
+            if not math.isfinite(slope_limit) or slope_limit < 0:
+                raise ValueError("max_slope_change_atr")
+            channel["max_slope_change_atr"] = slope_limit
         raw_horizons = channel.get("evaluation_horizons", list(DEFAULT_HORIZONS))
         if not isinstance(raw_horizons, list) or not raw_horizons:
             raise ValueError("evaluation_horizons")
@@ -162,10 +179,14 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                                             ch["max_structure_violations"], ch["equal_pivot_atr_tolerance"], ch["max_lookback_bars"], zz["atr_period"],
                                             ch["weight_decay"], ch["forming_min_high_pivots"], ch["forming_min_low_pivots"],
                                             ch["zone_mode"], ch["zone_atr_multiplier"], ch["residual_metric"], ch["residual_scale"],
-                                            ch["touch_mode"], ch["breakout_atr_tolerance"])
+                                            ch["touch_mode"], ch["breakout_atr_tolerance"],
+                                            ch["regression_mode"], ch["stability_lambda"], ch["stability_anchor_count"],
+                                            ch["stability_anchor_weight_start"], ch["stability_anchor_weight_end"],
+                                            ch["enable_geometry_constraints"], ch["max_origin_shift_atr"],
+                                            ch["max_historical_shift_atr"], ch["max_slope_change_atr"])
     classified = classify_pivots(candles, pivots, zz["atr_period"], ch["equal_pivot_atr_tolerance"])
     fingerprint = hashlib.sha256(json.dumps({"zigzag": zz, "channel": {k: v for k, v in ch.items() if k != "build_period_candles"}}, sort_keys=True).encode()).hexdigest()[:10]
-    label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_WLS_{ch['view_mode']}_{fingerprint}"
+    label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_{ch['regression_mode']}_{ch['view_mode']}_{fingerprint}"
     out = Path(data["results_dir"]) / "charts" / label
     out.mkdir(parents=True, exist_ok=True)
     pivot_path = out / "pivots.csv"
@@ -239,9 +260,8 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                       "--" if version.state == "FORMING" else "-", 0.65 if version.state == "FORMING" else 1.0,
                       version.state if j == 0 else None, include_crossing=True)
         else:
-            draw_line(range(version.structure_start_index, version.formed_index + 1), version, ":", 0.55, "retrospective")
-            draw_line(range(version.formed_index, build_candles), version,
-                      "--" if version.state == "FORMING" else "-", 0.75 if version.state == "FORMING" else 1.0, "available")
+            draw_line(range(version.structure_start_index, build_candles), version,
+                      "--" if version.state == "FORMING" else "-", 1.0, "current")
             draw_line(range(max(version.formed_index, build_candles - 1), len(frame)), version, "--", 0.95, "forecast", include_crossing=True)
     if ch["view_mode"] == "HISTORICAL" and frozen is not None and build_candles < len(frame):
         draw_line(range(max(frozen.formed_index, build_candles - 1), len(frame)), frozen, "--", 0.95, "forecast", include_crossing=True)
@@ -253,6 +273,27 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
         ax.scatter([p["index"] for p in used], [p["price"] for p in used], s=[25 + 115 * w / maximum_weight for w in weights],
                    facecolors="none", edgecolors="#111111", linewidths=1.0, label="Regression pivots (weight)", zorder=4)
         lifecycle = next(c for c in channels if c["channel_id"] == version.channel_id)
+        if ch["view_mode"] == "CURRENT":
+            ax.axvspan(version.structure_start_index, version.formed_index, color="#999999", alpha=0.045, label="Current fit shown retrospectively")
+            previous = next((v for v in reversed(versions) if v.channel_id == version.channel_id and v.version_id < version.version_id), None)
+            if previous is not None and ch["show_previous_version"]:
+                xs = np.array([version.structure_start_index, build_candles - 1])
+                for slope, intercept, color, label in ((previous.k_high, previous.b_high, "#8844aa", "Previous upper"),
+                                                       (previous.k_low, previous.b_low, "#4477aa", "Previous lower")):
+                    ax.plot(xs, slope * xs + intercept, color=color, linestyle=":", linewidth=1.0, label=label)
+            if ch["show_unstabilized_wls"] and version.baseline_high and version.baseline_low:
+                xs = np.array([version.structure_start_index, build_candles - 1])
+                for fit, color, label in ((version.baseline_high, "#a55846", "Unstabilized upper"),
+                                           (version.baseline_low, "#468c7d", "Unstabilized lower")):
+                    ax.plot(xs, fit["slope"] * xs + fit["intercept"], color=color, linestyle="-.", linewidth=1.0, label=label)
+            if ch["show_stability_anchors"] and previous is not None and version.stability_high:
+                anchor_x = np.asarray(version.stability_high["anchor_indices"])
+                ax.scatter(anchor_x, previous.k_high * anchor_x + previous.b_high, s=12, c="#9a2cbb", marker="x", label="Stability anchors", zorder=5)
+                ax.scatter(anchor_x, previous.k_low * anchor_x + previous.b_low, s=12, c="#1865ba", marker="x", zorder=5)
+            if ch["show_stability_metrics"] and version.stability_high and version.stability_low:
+                ax.text(0.45, 0.85, f"Δslope H/L {version.stability_high['slope_change']:.5g}/{version.stability_low['slope_change']:.5g}\nMax historical shift H/L {version.stability_high['max_historical_shift_atr']:.2f}/{version.stability_low['max_historical_shift_atr']:.2f} ATR",
+                        transform=ax.transAxes, va="top", bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
+            ax.axvline(version.formed_index, color="#666666", linestyle="--", linewidth=0.8, label="Latest coefficients available")
         for index, color, caption in ((version.structure_start_index, "#555555", "Structure start"),
                                       (lifecycle["forming_at_index"], "#e6912d", "FORMING"),
                                       (lifecycle["confirmed_at_index"], "#178658", "CONFIRMED")):
@@ -283,7 +324,7 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     # hourly chart, matching the reference's inset price series.
     x_padding = max(2.0, len(frame) * 0.05)
     ax.set_xlim(-x_padding, len(frame) - 1 + x_padding)
-    ax.set(title=f"{data['instrument']} · {data['timeframe']} · {zz['deviation_mode']} deviation {zz['deviation']:g} · {ch['view_mode']} · WLS", xlabel="UTC", ylabel="Price (USDT)")
+    ax.set(title=f"{data['instrument']} · {data['timeframe']} · {zz['deviation_mode']} deviation {zz['deviation']:g} · {ch['view_mode']} · {ch['regression_mode']}", xlabel="UTC", ylabel="Price (USDT)")
     ax.grid(alpha=0.2)
     ax.legend(loc="best")
     fig.tight_layout()
@@ -293,7 +334,9 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     summary = {"instrument": data["instrument"], "timeframe": data["timeframe"], "start_date": data["start_date"], "end_date": data["end_date"],
                "deviation_mode": zz["deviation_mode"], "deviation": zz["deviation"], "atr_period": zz["atr_period"], "min_bars_between_pivots": zz["min_bars_between_pivots"], "depth": zz["depth"],
                "build_period_candles": ch["build_period_candles"], "used_candles": build_candles,
-               "regression_mode": "WLS", "weight_decay": ch["weight_decay"],
+               "regression_mode": ch["regression_mode"], "weight_decay": ch["weight_decay"],
+               "stability_lambda": ch["stability_lambda"], "stability_anchor_count": ch["stability_anchor_count"],
+               "enable_geometry_constraints": ch["enable_geometry_constraints"],
                "zone_mode": ch["zone_mode"], "zone_atr_multiplier": ch["zone_atr_multiplier"],
                "residual_metric": ch["residual_metric"], "residual_scale": ch["residual_scale"],
                "touch_mode": ch["touch_mode"],

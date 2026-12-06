@@ -15,7 +15,20 @@ zigzag:
 
 channel:
   build_period_candles: null
+  regression_mode: STABLE_WLS
   weight_decay: 0.9
+  stability_lambda: 1.0
+  stability_anchor_count: 30
+  stability_anchor_weight_start: 2.0
+  stability_anchor_weight_end: 0.5
+  enable_geometry_constraints: true
+  max_origin_shift_atr: 0.5
+  max_historical_shift_atr: 1.0
+  max_slope_change_atr: null
+  show_previous_version: false
+  show_unstabilized_wls: false
+  show_stability_anchors: false
+  show_stability_metrics: true
   zone_mode: HYBRID
   zone_atr_multiplier: 0.25
   residual_metric: MEDIAN_ABS
