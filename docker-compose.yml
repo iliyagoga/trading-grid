@@ -5,3 +5,12 @@ services:
       - ./data:/app/data
       - ./results:/app/results
       - ./configs:/app/configs
+  web:
+    build: .
+    command: ["serve", "--config", "/app/configs/chart.yaml"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data
+      - ./results:/app/results
+      - ./configs:/app/configs

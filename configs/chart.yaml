@@ -1,0 +1,18 @@
+data:
+  instrument: BTC-USDT-SWAP
+  timeframe: 1H
+  start_date: "2025-01-01"
+  end_date: "2025-02-01"
+  cache_dir: data
+  results_dir: results
+
+zigzag:
+  deviation_mode: ATR
+  deviation: 2.0
+  atr_period: 14
+  min_bars_between_pivots: 3
+  depth: 1
+
+channel:
+  high_pivots_count: 3
+  low_pivots_count: 3

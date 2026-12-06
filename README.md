@@ -16,6 +16,20 @@ docker compose run --rm backtest compound --months 6
 docker compose run --rm backtest test
 ```
 
+## График, ZigZag, трендовый канал и веб-интерфейс
+
+Параметры находятся в [`configs/chart.yaml`](configs/chart.yaml): инструмент, даты (конец периода не включается), таймфрейм, отклонение ZigZag (проценты или множитель ATR), период ATR, минимальное число свечей между экстремумами и количество максимумов/минимумов для регрессий. Команда сохраняет свечи в `data/*.csv`, график в `results/charts/*/chart.png`, подтверждённые точки в `pivots.csv`, неизменяемую историю канала по свечам в `channel_history.csv` и сводку в `summary.json`.
+
+```bash
+docker compose run --rm backtest chart
+docker compose run --rm backtest chart --instrument ETH-USDT-SWAP --timeframe 15m --start-date 2025-01-01 --end-date 2025-02-01 --deviation-mode percent --deviation 3 --depth 2 --min-bars-between-pivots 5 --high-pivots-count 3 --low-pivots-count 3
+docker compose up -d web
+```
+
+После запуска откройте [http://localhost:8000](http://localhost:8000). На странице есть отдельные поля ZigZag `deviation` и `depth`, кнопки загрузки CSV и расчёта графика, а также список готовых графиков и ссылки на файлы. `depth` — минимум свечей от экстремума до его подтверждения; `min_bars_between_pivots` — расстояние между соседними экстремумами. Без Docker: `python -m src.main chart` и `python -m src.main serve`; установите зависимости из `requirements.txt`.
+
+ZigZag хранит цену экстремума по HIGH/LOW свечи; разворот подтверждается ценой закрытия текущей свечи. ATR — простое среднее истинного диапазона за последние `atr_period` свечей, доступное только после прогрева. Точка появляется лишь при подтверждении, а `confirmed_at` в CSV показывает его время. Регрессии строятся независимо по последним подтверждённым точкам каждого типа, начиная с указанного количества; X — индекс свечи экстремума. Каждая строка истории канала рассчитана только из доступных на тот момент точек. Если верхняя граница ниже нижней, строка помечается невалидной и границы не выводятся. График показывает свечи, ZigZag по времени подтверждения, отметки экстремумов на их свечах, обе границы, заливку валидной области и последние наклоны/R². Торговых сигналов здесь нет.
+
 Use a different YAML file or instrument/model with:
 
 ```bash

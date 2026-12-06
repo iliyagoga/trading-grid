@@ -305,17 +305,50 @@ def cmd_compound(cfg: dict, instrument: str, months: int = 6, selected_model: st
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="OKX neutral-grid historical backtester")
-    parser.add_argument("command", nargs="?", choices=["download", "run", "study", "monthly", "compound", "test"], default="run")
-    parser.add_argument("--config", default="configs/default.yaml")
+    parser.add_argument("command", nargs="?", choices=["download", "run", "study", "monthly", "compound", "chart", "serve", "test"], default="run")
+    parser.add_argument("--config")
     parser.add_argument("--instrument", help="Override configured instrument")
     parser.add_argument("--model", choices=["high_first", "low_first", "conservative"])
     parser.add_argument("--factor", choices=["lookback_hours", "grid_count", "boundary_extension_pct", "cooldown_minutes", "analysis_timeframe"])
     parser.add_argument("--months", type=int, default=3)
+    parser.add_argument("--timeframe")
+    parser.add_argument("--start-date")
+    parser.add_argument("--end-date")
+    parser.add_argument("--deviation-mode", choices=["ATR", "percent"])
+    parser.add_argument("--deviation", type=float)
+    parser.add_argument("--atr-period", type=int)
+    parser.add_argument("--min-bars-between-pivots", type=int)
+    parser.add_argument("--depth", type=int)
+    parser.add_argument("--high-pivots-count", type=int)
+    parser.add_argument("--low-pivots-count", type=int)
+    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args(argv)
     if args.command == "test":
         import pytest
         return int(pytest.main(["-q", "tests"]))
-    cfg = load_config(args.config); instrument = args.instrument or cfg["data"]["instrument"]
+    if args.command in ("chart", "serve"):
+        from .charting import create_chart, load_chart_config, validate_chart_config
+        cfg = load_chart_config(args.config or "configs/chart.yaml")
+        for field, value in (("instrument", args.instrument), ("timeframe", args.timeframe), ("start_date", args.start_date), ("end_date", args.end_date)):
+            if value is not None:
+                cfg["data"][field] = value
+        for field in ("deviation_mode", "deviation", "atr_period", "min_bars_between_pivots", "depth"):
+            value = getattr(args, field)
+            if value is not None:
+                cfg["zigzag"][field] = value
+        for field in ("high_pivots_count", "low_pivots_count"):
+            value = getattr(args, field)
+            if value is not None:
+                cfg["channel"][field] = value
+        validate_chart_config(cfg)
+        if args.command == "chart":
+            print(json.dumps(create_chart(cfg), indent=2, ensure_ascii=False))
+        else:
+            from .web import create_app
+            create_app(cfg).run(host=args.host, port=args.port, debug=False)
+        return 0
+    cfg = load_config(args.config or "configs/default.yaml"); instrument = args.instrument or cfg["data"]["instrument"]
     if args.command == "download": cmd_download(cfg, instrument)
     elif args.command == "study": cmd_study(cfg, instrument, args.model, args.factor)
     elif args.command == "monthly": cmd_monthly(cfg, instrument, args.months, args.model)
