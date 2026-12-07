@@ -236,8 +236,11 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     elif ch["view_mode"] == "HISTORICAL":
         shown_versions = [v for v in versions if v.formed_index < build_candles]
     else:
-        shown_versions = [next(v for v in reversed(versions) if v.channel_id == channel["channel_id"] and v.formed_index < build_candles)
-                          for channel in channels if any(v.channel_id == channel["channel_id"] and v.formed_index < build_candles for v in versions)]
+        latest_by_channel = {}
+        for version in versions:
+            if version.formed_index < build_candles:
+                latest_by_channel[version.channel_id] = version
+        shown_versions = list(latest_by_channel.values())
 
     def draw_line(indices, version, style, alpha=1.0, label=None, include_crossing=False):
         x = np.asarray(indices, dtype=float)
@@ -275,10 +278,11 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     for j, version in enumerate(shown_versions):
         if ch["view_mode"] == "ALL_CHANNELS":
             end = min(version.active_until_index, build_candles)
-            draw_line(range(version.structure_start_index, end), version,
+            start = next(v.structure_start_index for v in versions if v.channel_id == version.channel_id)
+            draw_line(range(start, end), version,
                       "--" if version.breakout_started_at_index is not None and version.completed_at_index is None else "-",
                       0.9, f"#{version.channel_id} {version.direction}")
-            if version.breakout_started_at_index is not None:
+            if version.breakout_started_at_index is not None and version.breakout_started_at_index >= version.formed_index:
                 first = version.breakout_started_at_index
                 ax.scatter(first, frame.close.iloc[first], marker="x", s=70, color="#ed7b27", zorder=6,
                            label=f"#{version.channel_id} first breakout")
@@ -289,7 +293,7 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                 if completed < len(frame):
                     ax.scatter(completed, frame.close.iloc[completed], marker="X", s=75, color="#c32626", zorder=6,
                                label=f"#{version.channel_id} completed")
-            ax.text(version.structure_start_index, version.k_high * version.structure_start_index + version.b_high,
+            ax.text(start, version.k_high * start + version.b_high,
                     f"#{version.channel_id} {version.direction}", fontsize=8, color="#633084")
         elif ch["view_mode"] == "HISTORICAL":
             draw_line(range(version.formed_index, min(version.active_until_index, build_candles)), version,
