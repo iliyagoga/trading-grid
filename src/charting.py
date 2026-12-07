@@ -79,14 +79,22 @@ def validate_chart_config(cfg: dict) -> dict:
         if isinstance(anchor_count, bool) or str(anchor_count) != str(int(anchor_count)) or int(anchor_count) < 2:
             raise ValueError("stability_anchor_count")
         channel["stability_anchor_count"] = int(anchor_count)
+        confirmation = channel.get("breakout_confirmation_bars", 3)
+        if isinstance(confirmation, bool) or str(confirmation) != str(int(confirmation)) or int(confirmation) < 1:
+            raise ValueError("breakout_confirmation_bars")
+        channel["breakout_confirmation_bars"] = int(confirmation)
+        horizon = channel.get("geometry_horizon_bars", 24)
+        if isinstance(horizon, bool) or str(horizon) != str(int(horizon)) or int(horizon) < 0:
+            raise ValueError("geometry_horizon_bars")
+        channel["geometry_horizon_bars"] = int(horizon)
         channel["zone_mode"] = str(channel.get("zone_mode", "HYBRID")).upper()
         channel["residual_metric"] = str(channel.get("residual_metric", "MEDIAN_ABS")).upper()
         channel["touch_mode"] = str(channel.get("touch_mode", "wick_touch"))
         if channel["zone_mode"] not in ZONE_MODES or channel["residual_metric"] not in RESIDUAL_METRICS or channel["touch_mode"] not in TOUCH_MODES:
             raise ValueError("zone_mode, residual_metric or touch_mode")
         for key in ("show_zone_mid", "show_zone_inner", "show_zone_outer", "show_zone_fill", "show_zone_width_labels",
-                    "enable_geometry_constraints", "show_previous_version", "show_unstabilized_wls", "show_stability_anchors", "show_stability_metrics"):
-            raw = channel.get(key, key in ("show_zone_mid", "show_zone_inner", "show_zone_outer", "show_zone_fill", "show_zone_width_labels", "enable_geometry_constraints", "show_stability_metrics"))
+                    "enable_geometry_constraints", "show_previous_version", "show_unstabilized_wls", "show_stability_anchors", "show_stability_metrics", "freeze_channel_during_breakout"):
+            raw = channel.get(key, key in ("show_zone_mid", "show_zone_inner", "show_zone_outer", "show_zone_fill", "show_zone_width_labels", "enable_geometry_constraints", "show_stability_metrics", "freeze_channel_during_breakout"))
             if isinstance(raw, str):
                 if raw.lower() not in ("true", "false", "on", "off", "1", "0"):
                     raise ValueError(key)
@@ -97,10 +105,11 @@ def validate_chart_config(cfg: dict) -> dict:
         for key, default in (("weight_decay", 0.9), ("touch_atr_tolerance", 0.25), ("breakout_atr_tolerance", 0.2),
                              ("zone_atr_multiplier", 0.25), ("residual_scale", 1.0),
                              ("stability_lambda", 1.0), ("stability_anchor_weight_start", 2.0),
-                             ("stability_anchor_weight_end", 0.5), ("max_origin_shift_atr", 0.5),
-                             ("max_historical_shift_atr", 1.0)):
+                             ("stability_anchor_weight_end", 0.5), ("breakout_distance_atr", 1.0), ("max_origin_shift_atr", 0.5),
+                             ("max_historical_shift_atr", 1.0), ("min_channel_width_atr", 0.25),
+                             ("max_channel_slope_ratio", 5.0)):
             value = float(channel.get(key, default))
-            if not math.isfinite(value) or value < 0 or (key == "weight_decay" and not 0 < value <= 1) or (key.startswith("stability_anchor_weight") and value <= 0):
+            if not math.isfinite(value) or value < 0 or (key == "weight_decay" and not 0 < value <= 1) or (key.startswith("stability_anchor_weight") and value <= 0) or (key == "max_channel_slope_ratio" and value < 1):
                 raise ValueError(key)
             channel[key] = value
         slope_limit = channel.get("max_slope_change_atr")
@@ -148,8 +157,8 @@ def validate_chart_config(cfg: dict) -> dict:
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"Invalid channel parameter: {exc}") from exc
     channel.setdefault("view_mode", "CURRENT")
-    if channel["view_mode"] not in ("CURRENT", "HISTORICAL"):
-        raise ValueError("channel.view_mode must be CURRENT or HISTORICAL")
+    if channel["view_mode"] not in ("CURRENT", "HISTORICAL", "ALL_CHANNELS"):
+        raise ValueError("channel.view_mode must be CURRENT, HISTORICAL or ALL_CHANNELS")
     data.setdefault("cache_dir", "data")
     data.setdefault("results_dir", "results")
     return cfg
@@ -183,7 +192,10 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                                             ch["regression_mode"], ch["stability_lambda"], ch["stability_anchor_count"],
                                             ch["stability_anchor_weight_start"], ch["stability_anchor_weight_end"],
                                             ch["enable_geometry_constraints"], ch["max_origin_shift_atr"],
-                                            ch["max_historical_shift_atr"], ch["max_slope_change_atr"])
+                                            ch["max_historical_shift_atr"], ch["max_slope_change_atr"],
+                                            ch["breakout_confirmation_bars"], ch["breakout_distance_atr"],
+                                            ch["freeze_channel_during_breakout"], build_candles,
+                                            ch["geometry_horizon_bars"], ch["min_channel_width_atr"], ch["max_channel_slope_ratio"])
     classified = classify_pivots(candles, pivots, zz["atr_period"], ch["equal_pivot_atr_tolerance"])
     fingerprint = hashlib.sha256(json.dumps({"zigzag": zz, "channel": {k: v for k, v in ch.items() if k != "build_period_candles"}}, sort_keys=True).encode()).hexdigest()[:10]
     label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_{ch['regression_mode']}_{ch['view_mode']}_{fingerprint}"
@@ -197,10 +209,10 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     history.to_csv(history_path, index=False)
     versions_path = out / "channel_versions.json"
     versions_path.write_text(json.dumps([version.as_record() for version in versions], indent=2, ensure_ascii=False), encoding="utf-8")
-    channels = summarize_channels(versions, len(frame))
+    channels = summarize_channels(versions, len(frame), history)
     channels_path = out / "channels.json"
     channels_path.write_text(json.dumps(channels, indent=2, ensure_ascii=False), encoding="utf-8")
-    frozen = next((v for v in reversed(versions) if v.formed_index < build_candles and v.active_until_index >= build_candles), None)
+    frozen = next((v for v in reversed(versions) if v.formed_index < build_candles and v.active_until_index >= build_candles and v.completed_at_index is None), None)
     evaluation = evaluate_forecast(frame, frozen, build_candles, ch["evaluation_horizons"], zz["atr_period"],
                                    ch["touch_atr_tolerance"], ch["breakout_atr_tolerance"], touch_mode=ch["touch_mode"])
     evaluation_path = out / "forecast_evaluation.csv"
@@ -219,7 +231,13 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
             if pivot.classification:
                 ax.annotate(pivot.classification, (pivot.index, pivot.price), xytext=(0, 9 if pivot.kind == "HIGH" else -13), textcoords="offset points", ha="center", fontsize=7, color="#333333")
     plotted_upper, plotted_lower = [], []
-    shown_versions = [frozen] if ch["view_mode"] == "CURRENT" and frozen is not None else (versions if ch["view_mode"] == "HISTORICAL" else [])
+    if ch["view_mode"] == "CURRENT":
+        shown_versions = [frozen] if frozen is not None else []
+    elif ch["view_mode"] == "HISTORICAL":
+        shown_versions = [v for v in versions if v.formed_index < build_candles]
+    else:
+        shown_versions = [next(v for v in reversed(versions) if v.channel_id == channel["channel_id"] and v.formed_index < build_candles)
+                          for channel in channels if any(v.channel_id == channel["channel_id"] and v.formed_index < build_candles for v in versions)]
 
     def draw_line(indices, version, style, alpha=1.0, label=None, include_crossing=False):
         x = np.asarray(indices, dtype=float)
@@ -255,7 +273,25 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
             ax.fill_between(x, lower_inner, upper_inner, where=valid, color="#748de1", alpha=0.04)
 
     for j, version in enumerate(shown_versions):
-        if ch["view_mode"] == "HISTORICAL":
+        if ch["view_mode"] == "ALL_CHANNELS":
+            end = min(version.active_until_index, build_candles)
+            draw_line(range(version.structure_start_index, end), version,
+                      "--" if version.breakout_started_at_index is not None and version.completed_at_index is None else "-",
+                      0.9, f"#{version.channel_id} {version.direction}")
+            if version.breakout_started_at_index is not None:
+                first = version.breakout_started_at_index
+                ax.scatter(first, frame.close.iloc[first], marker="x", s=70, color="#ed7b27", zorder=6,
+                           label=f"#{version.channel_id} first breakout")
+                ax.annotate(f"{version.breakout_direction or ''} pending", (first, frame.close.iloc[first]),
+                            xytext=(3, 10), textcoords="offset points", fontsize=7, color="#a44d10")
+            if version.completed_at_index is not None:
+                completed = version.completed_at_index
+                if completed < len(frame):
+                    ax.scatter(completed, frame.close.iloc[completed], marker="X", s=75, color="#c32626", zorder=6,
+                               label=f"#{version.channel_id} completed")
+            ax.text(version.structure_start_index, version.k_high * version.structure_start_index + version.b_high,
+                    f"#{version.channel_id} {version.direction}", fontsize=8, color="#633084")
+        elif ch["view_mode"] == "HISTORICAL":
             draw_line(range(version.formed_index, min(version.active_until_index, build_candles)), version,
                       "--" if version.state == "FORMING" else "-", 0.65 if version.state == "FORMING" else 1.0,
                       version.state if j == 0 else None, include_crossing=True)
@@ -263,7 +299,7 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
             draw_line(range(version.structure_start_index, build_candles), version,
                       "--" if version.state == "FORMING" else "-", 1.0, "current")
             draw_line(range(max(version.formed_index, build_candles - 1), len(frame)), version, "--", 0.95, "forecast", include_crossing=True)
-    if ch["view_mode"] == "HISTORICAL" and frozen is not None and build_candles < len(frame):
+    if ch["view_mode"] in ("HISTORICAL", "ALL_CHANNELS") and frozen is not None and build_candles < len(frame):
         draw_line(range(max(frozen.formed_index, build_candles - 1), len(frame)), frozen, "--", 0.95, "forecast", include_crossing=True)
     if shown_versions:
         version = shown_versions[-1]
@@ -301,11 +337,15 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                 ax.axvline(index, color=color, linestyle=":", linewidth=0.8, label=caption)
         quality_high = f"{version.r2_high:.3f}" if version.r2_high is not None else "n/a"
         quality_low = f"{version.r2_low:.3f}" if version.r2_low is not None else "n/a"
-        ax.text(0.45, 0.98, f"{version.direction} · {version.state} · {version.regression_mode}\nHIGH n={version.high_pivots_count}, R²={quality_high} · LOW n={version.low_pivots_count}, R²={quality_low}",
+        ax.text(0.45, 0.98, f"{version.direction} · {lifecycle['state']} · {version.regression_mode}\nHIGH n={version.high_pivots_count}, R²={quality_high} · LOW n={version.low_pivots_count}, R²={quality_low}",
                 transform=ax.transAxes, va="top", bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
         if ch["show_zone_width_labels"]:
             ax.text(0.45, 0.91, f"{version.zone_mode} zones · upper ±{version.upper_zone_half_width:.4g} · lower ±{version.lower_zone_half_width:.4g}",
                     transform=ax.transAxes, va="top", bbox=dict(facecolor="white", alpha=0.8, edgecolor="none"))
+    elif ch["view_mode"] == "CURRENT":
+        ax.text(0.02, 0.98, "SEARCHING · нет актуального канала",
+                transform=ax.transAxes, ha="left", va="top",
+                bbox=dict(facecolor="white", alpha=0.85, edgecolor="none"))
     if build_candles < len(frame):
         ax.axvline(build_candles - 0.5, color="#777777", linestyle=":", linewidth=1.2, label="Build period end")
     ticks = np.unique(np.linspace(0, len(frame) - 1, min(9, len(frame)), dtype=int))
@@ -326,7 +366,7 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     ax.set_xlim(-x_padding, len(frame) - 1 + x_padding)
     ax.set(title=f"{data['instrument']} · {data['timeframe']} · {zz['deviation_mode']} deviation {zz['deviation']:g} · {ch['view_mode']} · {ch['regression_mode']}", xlabel="UTC", ylabel="Price (USDT)")
     ax.grid(alpha=0.2)
-    ax.legend(loc="best")
+    ax.legend(loc="upper right")
     fig.tight_layout()
     chart_path = out / "chart.png"
     fig.savefig(chart_path, dpi=150)
@@ -346,7 +386,7 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                "equal_pivot_atr_tolerance": ch["equal_pivot_atr_tolerance"], "max_lookback_bars": ch["max_lookback_bars"],
                "touch_atr_tolerance": ch["touch_atr_tolerance"], "breakout_atr_tolerance": ch["breakout_atr_tolerance"],
                "evaluation_horizon": ch["evaluation_horizon"], "view_mode": ch["view_mode"], "channel_versions": len(versions),
-               "channel_count": len(channels), "channel_state": frozen.state if frozen is not None else "UNDEFINED",
+               "channel_count": len(channels), "channel_state": str(history.state.iloc[build_candles - 1]),
                "channel_id": frozen.channel_id if frozen is not None else None,
                "direction": shown_versions[-1].direction if shown_versions else None,
                "candles": len(candles), "gaps": report_gaps(candles, data["timeframe"]), "confirmed_pivots": len(pivots),

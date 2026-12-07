@@ -51,11 +51,11 @@ def test_weighted_fit_tracks_speed_change(prices, accelerating):
     assert (recent["slope"] > equal_weights["slope"]) == accelerating
 
 
-def test_insufficient_extremes_leave_channel_undefined():
+def test_insufficient_extremes_leave_channel_searching():
     frame = candles([100] * 16)
     versions, history = build_channel_state(frame, pivot_frame().iloc[:3], atr_period=2)
     assert versions == []
-    assert (history.state == "UNDEFINED").all()
+    assert (history.state == "SEARCHING").all()
 
 
 def test_channel_versions_are_causal_and_immutable():
@@ -75,7 +75,7 @@ def test_channel_versions_are_causal_and_immutable():
                                    weight_decay=.9, atr_period=2, equal_pivot_atr_tolerance=0)
     assert [v.as_record() for v in versions if v.formed_index < 21][:-1] == [v.as_record() for v in short][:-1]
     assert summarize_channels(versions, len(frame))[0]["forming_at_index"] is not None
-    assert history.state.isin(["UNDEFINED", "FORMING", "CONFIRMED"]).all()
+    assert history.state.isin(["SEARCHING", "FORMING", "CONFIRMED", "BREAKOUT_PENDING", "COMPLETED"]).all()
 
 
 def test_forecast_reports_incomplete_without_future_prices():

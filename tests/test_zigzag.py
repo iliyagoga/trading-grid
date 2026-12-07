@@ -2,7 +2,7 @@ import pandas as pd
 import pytest
 
 from src.zigzag import calculate_zigzag
-from src.trend_channel import build_channel, build_channel_state, classify_pivots
+from src.trend_channel import build_channel, build_channel_state, classify_pivots, _structure_suffix
 
 
 def candles(prices):
@@ -55,9 +55,9 @@ def test_channel_uses_only_confirmed_pivots_and_does_not_repaint():
     assert len(versions) >= 2
     assert versions[0].active_until_index == versions[1].formed_index
     assert all(p["confirmed_index"] <= v.formed_index for v in versions for p in v.high_pivots + v.low_pivots)
-    assert versions[-1].high_pivots_count == 4
-    assert versions[-1].low_pivots_count == 4
-    assert versions[-1].structure_start_index == 1
+    assert versions[-1].high_pivots_count == 3
+    assert versions[-1].low_pivots_count == 3
+    assert versions[-1].structure_start_index == 5
     assert all(v.direction == "DOWN" for v in versions)
     for end in range(1, len(frame) + 1):
         prefix = pivots[pivots.confirmed_index < end]
@@ -88,13 +88,15 @@ def test_one_violation_keeps_structure_and_second_ends_it():
                                    ("HIGH", 13, 116), ("LOW", 15, 75), ("HIGH", 17, 117)]
     ])
     versions, history = build_channel_state(frame, pivots, 3, 3, atr_period=2)
-    one_violation = [v for v in versions if v.formed_index == 14]
-    assert len(one_violation) == 1
-    assert one_violation[0].direction == "DOWN"
-    assert one_violation[0].structure_start_index == 1
-    assert one_violation[0].structure_violations == 1
-    assert versions[-1].active_until_index == 18
-    assert pd.isna(history.loc[18, "version_id"])
+    classified = classify_pivots(frame, pivots, atr_period=2).to_dict("records")
+    one_violation = _structure_suffix(classified[:-1], "DOWN", 16, 1, None)
+    assert one_violation is not None
+    assert one_violation[0][0]["index"] == 5
+    assert one_violation[1] == 1
+    assert _structure_suffix(classified, "DOWN", 18, 1, None) is None
+    # A second classification violation alone does not complete the trend.
+    assert versions[-1].completed_at_index is None
+    assert history.loc[18, "state"] != "COMPLETED"
 
 
 def test_max_lookback_caps_structure_start():
@@ -126,7 +128,7 @@ def test_crossed_channel_is_invalid():
 
 
 def test_regression_coefficients():
-    frame = candles([100] * 12)
+    frame = candles([100] * 16)
     pivots = pd.DataFrame([
         {"kind": "HIGH", "index": 0, "price": 120, "confirmed_index": 1},
         {"kind": "LOW", "index": 1, "price": 90, "confirmed_index": 2},
@@ -134,8 +136,11 @@ def test_regression_coefficients():
         {"kind": "LOW", "index": 4, "price": 96, "confirmed_index": 5},
         {"kind": "HIGH", "index": 6, "price": 132, "confirmed_index": 7},
         {"kind": "LOW", "index": 7, "price": 102, "confirmed_index": 8},
+        {"kind": "HIGH", "index": 9, "price": 138, "confirmed_index": 10},
+        {"kind": "LOW", "index": 10, "price": 108, "confirmed_index": 11},
     ])
-    row = build_channel(frame, pivots, 3, 3).iloc[-1]
+    row = build_channel(frame, pivots, 3, 3, breakout_confirmation_bars=100,
+                        freeze_channel_during_breakout=False).iloc[-1]
     assert row.valid
     assert row.k_high == pytest.approx(2)
     assert row.k_low == pytest.approx(2)

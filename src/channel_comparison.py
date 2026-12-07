@@ -36,7 +36,8 @@ def compare_channels(candles: pd.DataFrame, cfg: dict, output_csv: str | Path | 
                                               ch["max_historical_shift_atr"], ch["max_slope_change_atr"])
             samples = []
             for version in versions:
-                if version.state != "CONFIRMED" or version.formed_index + 1 + horizon > len(frame):
+                if (version.state not in ("CONFIRMED", "COMPLETED") or version.high_pivots_count < 3 or version.low_pivots_count < 3
+                        or version.formed_index + 1 + horizon > len(frame)):
                     continue
                 metric = evaluate_forecast(frame, version, version.formed_index + 1, [horizon], zz["atr_period"],
                                            ch["touch_atr_tolerance"], ch["breakout_atr_tolerance"], atr, ch["touch_mode"]).iloc[0]
@@ -54,7 +55,7 @@ def compare_channels(candles: pd.DataFrame, cfg: dict, output_csv: str | Path | 
                          "max_structure_violations": allowed, "forming_high": 2,
                          "forming_low": 2, "confirmed_high": 3,
                          "confirmed_low": 3, "horizon": horizon,
-                         "confirmed_versions": sum(v.state == "CONFIRMED" for v in versions), "complete_forecasts": count,
+                         "confirmed_versions": sum(v.high_pivots_count >= 3 and v.low_pivots_count >= 3 for v in versions), "complete_forecasts": count,
                          "close_inside_pct": coverage, "mean_width_atr": width,
                          "mean_outside_deviation_atr": outside, "breakout_rate": breakout, "score": score})
     result = pd.DataFrame(rows).sort_values("score", ascending=False, na_position="last").reset_index(drop=True)

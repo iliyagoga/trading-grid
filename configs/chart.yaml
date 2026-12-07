@@ -25,6 +25,12 @@ channel:
   max_origin_shift_atr: 0.5
   max_historical_shift_atr: 1.0
   max_slope_change_atr: null
+  geometry_horizon_bars: 24
+  min_channel_width_atr: 0.25
+  max_channel_slope_ratio: 5.0
+  breakout_confirmation_bars: 3
+  breakout_distance_atr: 1.0
+  freeze_channel_during_breakout: true
   show_previous_version: false
   show_unstabilized_wls: false
   show_stability_anchors: false
@@ -50,4 +56,4 @@ channel:
   evaluation_horizons: [12, 24, 48, 72, 168]
   evaluation_horizon: 24
   max_lookback_bars: null
-  view_mode: CURRENT
+  view_mode: ALL_CHANNELS
