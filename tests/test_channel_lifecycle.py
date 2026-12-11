@@ -152,3 +152,52 @@ def test_downturn_starts_at_high_before_ll_lh():
     selected, violations, _ = _structure_suffix(history, "DOWN", 6, 1, None)
     assert selected[0]["index"] == 2
     assert violations == 0
+
+
+@pytest.mark.parametrize("direction", ["UP", "DOWN"])
+def test_parallel_discovery_forms_at_two_and_confirms_at_three(direction):
+    candles, pivots = scenario(confirmed=True)
+    if direction == "UP":
+        candles = candles.assign(open=200-candles.open, close=200-candles.close,
+                                 high=200-candles.low, low=200-candles.high)
+        pivots = pivots.assign(price=200-pivots.price, kind=pivots.kind.map({"LOW": "HIGH", "HIGH": "LOW"}))
+    diag = {}
+    versions, history = run(candles, pivots, parallel_candidates=True, diagnostics=diag)
+    confirming = next(v for v in versions if v.state == "CONFIRMED")
+    forming = next(v for v in versions if v.state == "FORMING")
+    assert forming.direction == confirming.direction == direction
+    assert (forming.high_pivots_count, forming.low_pivots_count) == (2, 2)
+    assert (confirming.high_pivots_count, confirming.low_pivots_count) == (3, 3)
+    assert history.state.iloc[forming.formed_index] == "FORMING"
+    assert sum(bool(row.get("selected")) for row in diag["candidates"]) == len(versions)
+
+
+def test_confirmed_seed_pivots_and_geometry_are_preserved_on_timeout():
+    candles, pivots = scenario(confirmed=True, spike=range(37, 44))
+    diagnostics = {}
+    versions, _ = run(candles, pivots, parallel_candidates=True, max_breakout_pending_bars=3,
+                      diagnostics=diagnostics)
+    earlier, _ = run(candles.iloc[:39], pivots, parallel_candidates=True, max_breakout_pending_bars=3)
+    confirmed = [v for v in versions if v.state == "CONFIRMED"]
+    finished = next(v for v in confirmed if v.completed_at_index is not None)
+    previous = earlier[-1]
+    assert finished.completed_at_index == 39
+    assert finished.breakout_reason == "breakout_pending_limit"
+    assert diagnostics["breakouts"][-1]["reason"] == "PENDING_LIMIT"
+    for field in ("structure_start_index", "k_high", "b_high", "k_low", "b_low",
+                  "upper_zone_half_width", "lower_zone_half_width", "high_pivots", "low_pivots"):
+        assert getattr(previous, field) == getattr(finished, field)
+    for older, newer in zip(confirmed, confirmed[1:]):
+        if older.channel_id == newer.channel_id:
+            assert older.structure_start_index == newer.structure_start_index
+            for field in ("high_pivots", "low_pivots"):
+                assert getattr(newer, field)[:len(getattr(older, field))] == getattr(older, field)
+
+
+def test_parallel_search_enumerates_multiple_anchored_starts():
+    from src.trend_channel import _structure_candidates
+
+    pivots = [{"kind": "LOW" if i % 2 == 0 else "HIGH", "index": i,
+               "classification": "HL" if i % 2 == 0 else "HH"} for i in range(8)]
+    starts = [p[0][0]["index"] for p in _structure_candidates(pivots, "UP", 8, 1, None)]
+    assert starts == [0, 2, 4]

@@ -146,7 +146,7 @@ def assess_trend_health(frame, history, versions, classified, atr, cfg):
             completed.clear()
             changes.clear()
             last_version = pending = last_touch = None
-        if prev.state not in ("CONFIRMED", "BREAKOUT_PENDING"):
+        if prev.state not in ("FORMING", "CONFIRMED", "BREAKOUT_PENDING"):
             pending = None
             continue
         bounds = geometry(pre, i)
@@ -158,7 +158,7 @@ def assess_trend_health(frame, history, versions, classified, atr, cfg):
         inside = bounds["lower_outer"] <= bar.close <= bounds["upper_outer"]
         old_bounds = geometry(pre, i - 1)
         old_close = float(frame.close.iloc[i - 1])
-        approaches = (prev.state == "CONFIRMED" and old_bounds["lower_inner"] <= old_close <= old_bounds["upper_inner"]
+        approaches = (prev.state in ("FORMING", "CONFIRMED") and old_bounds["lower_inner"] <= old_close <= old_bounds["upper_inner"]
                       and sign * (old_close - old_bounds[f"{prefix}_inner"]) > 0
                       and sign * (bar.open - outer) >= 0)
         if pending is not None:

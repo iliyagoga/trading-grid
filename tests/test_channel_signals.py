@@ -274,3 +274,29 @@ def test_rearm_distance_modes_and_invalid_width(mode, expected):
     cfg = config(enable_adaptive_rearm=True, rearm_mode=mode)
     assert rearm_distance(10, 2, cfg) == expected
     assert rearm_distance(0, 2, cfg) is None
+
+
+def test_forming_signal_requires_opt_in_and_keeps_version_metadata():
+    frame, history, versions = fixture(bars=[(105, 106, 104, 105), (102, 105, 100, 104)],
+                                       states=["FORMING", "FORMING"])
+    versions[0].structure_start_index = 0
+    versions[0].high_pivots_count = versions[0].low_pivots_count = 2
+    assert not detect_signals(frame, history, versions, config(), 2)[0]
+    cfg = config(signal_allowed_states=["FORMING"], enable_trend_health_filter=True,
+                 allowed_forming_health_states=["WEAKENING"])
+    signals, _ = detect_signals(frame, history, versions, cfg, 2, health={1: {"health_state": "WEAKENING"}})
+    assert len(signals) == 1
+    assert signals[0]["channel_state_at_signal"] == "FORMING"
+    assert signals[0]["high_pivots_count"] == 2 and signals[0]["channel_age_bars"] == 1
+
+
+def test_replacing_preliminary_seed_cancels_pending_signal():
+    frame, history, versions = fixture(bars=[(105, 106, 104, 105), (102, 103, 100, 100.5),
+                                             (101, 105, 100, 104)],
+                                       states=["FORMING"] * 3, version_change=2)
+    versions[0].structure_start_index = 0
+    versions[1].structure_start_index = 1
+    cfg = config(signal_allowed_states=["FORMING", "CONFIRMED"])
+    signals, events = detect_signals(frame, history, versions, cfg, 2)
+    assert not signals
+    assert events[-1]["reason"] == "FORMING_CANDIDATE_REPLACED"

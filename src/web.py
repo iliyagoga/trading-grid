@@ -81,6 +81,15 @@ step="any" name="{{field}}" value="{{cfg.signals[field] if cfg.signals[field] is
 <small>Пустое поле свечного фильтра отключает его.</small>
 <label>Горизонты оценки, свечей<input name="signal_evaluation_horizons" value="{{cfg.signals.evaluation_horizons|join(', ')}}"></label>
 </div></fieldset>
+<fieldset><legend>Ранние каналы</legend><div class="fields">
+<label>Состояния для сигналов<select name="signal_allowed_states">{% for value in ('CONFIRMED','FORMING','FORMING,CONFIRMED') %}
+<option value="{{value}}" {% if cfg.signals.signal_allowed_states|join(',') == value %}selected{% endif %}>{{value}}</option>{% endfor %}</select></label>
+<label>Trend Health для FORMING<input name="allowed_forming_health_states" value="{{cfg.signals.allowed_forming_health_states|join(', ')}}"></label>
+<label>Лимит BREAKOUT_PENDING, свечей<input type="number" min="1" step="1" name="max_breakout_pending_bars" value="{{cfg.channel.max_breakout_pending_bars or ''}}"></label>
+{% for field, caption in discovery_switches %}
+<label>{{caption}}<select name="{{field}}"><option value="true" {% if cfg.channel[field] %}selected{% endif %}>Да</option><option value="false" {% if not cfg.channel[field] %}selected{% endif %}>Нет</option></select></label>
+{% endfor %}
+</div></fieldset>
 <fieldset><legend>Trend Health и Adaptive Rearm</legend><div class="fields">
 {% for field,caption in [('enable_trend_health_filter','Фильтр Trend Health'),
 ('enable_adaptive_rearm','Adaptive Rearm'),('require_new_correction','Требовать новую коррекцию'),
@@ -127,9 +136,11 @@ step="{{step}}" name="{{field}}" value="{{cfg.signals[field]}}" required></label
 <th>MFE среднее / медиана / P25 / P75</th><th>MAE среднее / медиана / P25 / P75</th>
 <th>Пробой входа, %</th><th>Центр, %</th><th>Противоположная зона, %</th></tr></thead>
 <tbody id="filter-stats"></tbody></table></div>
+<h3>История обнаружения каналов</h3>
+<p>{% for name,caption in discovery_downloads %}<a id="download-{{name}}" href="{{chart.discovery_urls[name]}}">{{caption}}</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>
 <h3>Оценка замороженных зон после ползунка</h3><div style="overflow-x:auto"><table id="forecast-table" border="1" cellpadding="6"><thead><tr><th>Горизонт</th><th>Статус</th><th>Свечей</th><th>Касание верх/низ, %</th><th>Close между зонами, %</th><th>Пробой верх/низ, %</th><th>Заход, ATR</th><th>Пробой, ATR</th><th>События касания верх/низ</th><th>Первое касание верх/низ</th><th>Первый пробой</th><th>Ширина зон верх/низ, ATR</th></tr></thead><tbody></tbody></table></div></article>
 <script>const slider=document.getElementById('build-slider'),hidden=document.getElementById('build-period-field'),count=document.getElementById('candle-count'),status=document.getElementById('slider-status'),form=document.getElementById('chart-form');let timer=null,busy=false,pending=false;
-async function recalculate(){if(busy){pending=true;return}busy=true;const wanted=slider.value;status.textContent='Пересчёт…';try{const payload=Object.fromEntries(new FormData(form));payload.build_period_candles=wanted;const response=await fetch('/recalculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const result=await response.json();if(!response.ok)throw Error(result.error||'Ошибка расчёта');if(slider.value===wanted){document.getElementById('chart-image').src=result.image_url;document.getElementById('image-link').href=result.image_url;document.getElementById('pivot-link').href=result.pivot_url;document.getElementById('channel-link').href=result.channel_url;document.getElementById('versions-link').href=result.versions_url;document.getElementById('lifecycle-link').href=result.lifecycle_url;document.getElementById('evaluation-link').href=result.evaluation_url;for(const [id,url] of [['signals-link',result.signals_url],['signal-eval-link',result.signal_evaluation_url],['touch-events-link',result.touch_events_url],['signals-json-link',result.signals_json_url],['comparison-csv',result.comparison_csv_url],['comparison-json',result.comparison_json_url]])document.getElementById(id).href=url;renderMetrics(result.evaluation);signalComparison=result.signal_comparison;filterComparison=result.filter_comparison;renderSignalStats();renderMarkers(result.signal_markers);updateFilterLinks(result);status.textContent='Готово'}}catch(error){status.textContent=error.message}finally{busy=false;if(pending){pending=false;recalculate()}}}
+async function recalculate(){if(busy){pending=true;return}busy=true;const wanted=slider.value;status.textContent='Пересчёт…';try{const payload=Object.fromEntries(new FormData(form));payload.build_period_candles=wanted;const response=await fetch('/recalculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const result=await response.json();if(!response.ok)throw Error(result.error||'Ошибка расчёта');if(slider.value===wanted){document.getElementById('chart-image').src=result.image_url;document.getElementById('image-link').href=result.image_url;document.getElementById('pivot-link').href=result.pivot_url;document.getElementById('channel-link').href=result.channel_url;document.getElementById('versions-link').href=result.versions_url;document.getElementById('lifecycle-link').href=result.lifecycle_url;document.getElementById('evaluation-link').href=result.evaluation_url;for(const [id,url] of [['signals-link',result.signals_url],['signal-eval-link',result.signal_evaluation_url],['touch-events-link',result.touch_events_url],['signals-json-link',result.signals_json_url],['comparison-csv',result.comparison_csv_url],['comparison-json',result.comparison_json_url]])document.getElementById(id).href=url;renderMetrics(result.evaluation);signalComparison=result.signal_comparison;filterComparison=result.filter_comparison;renderSignalStats();renderMarkers(result.signal_markers);updateFilterLinks(result);for(const [name,url] of Object.entries(result.discovery_urls))document.getElementById("download-"+name).href=url;status.textContent='Готово'}}catch(error){status.textContent=error.message}finally{busy=false;if(pending){pending=false;recalculate()}}}
 function renderMetrics(rows){const body=document.querySelector('#forecast-table tbody');body.replaceChildren();for(const row of rows){const tr=document.createElement('tr');for(const value of [row.horizon,row.status,row.evaluated_candles,`${fmt(row.upper_zone_touch_pct)}/${fmt(row.lower_zone_touch_pct)}`,row.inner_channel_close_pct,`${fmt(row.upper_zone_breakout_pct)}/${fmt(row.lower_zone_breakout_pct)}`,row.mean_zone_penetration_atr,row.mean_zone_breakout_depth_atr,`${row.upper_zone_touch_events}/${row.lower_zone_touch_events}`,`${fmt(row.bars_to_first_upper_zone_touch)}/${fmt(row.bars_to_first_lower_zone_touch)}`,row.bars_to_first_zone_breakout,`${fmt(row.upper_zone_width_atr)}/${fmt(row.lower_zone_width_atr)}`]){const td=document.createElement('td');td.textContent=fmt(value);tr.appendChild(td)}body.appendChild(tr)}}function fmt(value){return value==null?'—':typeof value==='number'?Number(value.toFixed(2)):value}
 let signalComparison = {{chart.signal_comparison|tojson}};
 let filterComparison = {{chart.filter_comparison|tojson}};
@@ -151,7 +162,7 @@ function renderMarkers(markers) {
         point.style.left = marker.x + '%';
         point.style.top = marker.y + '%';
         const content = [
-            marker.side + ' · ' + marker.reason + ' · ' + marker.signal_mode,
+            marker.side + ' · ' + marker.reason + ' · ' + marker.signal_mode + (marker.channel_state ? ' · ' + marker.channel_state : ''),
             'Канал ' + marker.channel_id + ' · версия ' + marker.version_id,
             'Trend Health ' + fmt(marker.health_state) + ' · ' + fmt(marker.health_score),
             'Структура / цена / геометрия / отскоки: ' + [marker.structure_score, marker.price_behavior_score, marker.geometry_score, marker.bounce_score].map(fmt).join(' / '),
@@ -236,6 +247,20 @@ HEALTH_FIELDS = [
 ]
 
 
+DISCOVERY_SWITCHES = (
+    ("parallel_candidates", "Параллельный поиск"), ("show_forming_channels", "Каналы FORMING"),
+    ("show_confirmed_channels", "Каналы CONFIRMED"), ("show_rejected_candidates", "Отклонённая геометрия"),
+    ("show_detection_events", "Метки обнаружения и задержки"), ("show_forming_signals", "Сигналы FORMING"),
+    ("show_confirmed_signals", "Сигналы CONFIRMED"),
+)
+DISCOVERY_DOWNLOADS = (
+    ("channel_candidates", "Кандидаты"), ("candidate_rejections", "Причины отказа"),
+    ("channel_detection_metrics", "Метрики обнаружения"), ("channel_walk_forward", "Прогнозы версий"),
+    ("forming_signal_evaluation", "Оценка FORMING"), ("confirmed_signal_evaluation", "Оценка CONFIRMED"),
+    ("breakout_diagnostics", "Диагностика пробоев"),
+)
+
+
 def create_app(base_cfg: dict) -> Flask:
     app = Flask(__name__)
     cache_dir = Path(base_cfg["data"]["cache_dir"]).resolve()
@@ -253,7 +278,10 @@ def create_app(base_cfg: dict) -> Flask:
         for old, new in (("min_high_pivots", "confirmed_min_high_pivots"), ("min_low_pivots", "confirmed_min_low_pivots")):
             if old in values and new not in values:
                 cfg["channel"][new] = values[old]
-        for field in SIGNAL_DEFAULTS.keys() - {"signal_allowed_states", "evaluation_horizons"}:
+        for field in ["max_breakout_pending_bars", *(name for name, _ in DISCOVERY_SWITCHES)]:
+            if field in values:
+                cfg["channel"][field] = values[field]
+        for field in SIGNAL_DEFAULTS.keys() - {"evaluation_horizons"}:
             if field in values:
                 cfg["signals"][field] = values[field]
         if "signal_evaluation_horizons" in values:
@@ -278,6 +306,8 @@ def create_app(base_cfg: dict) -> Flask:
                 **{f"{key}_url": url_for("chart_file", filename=f"{folder}/{name}.csv") for key, name in (
                     ("health", "trend_health"), ("bounces", "health_bounces"), ("rearm", "rearm_events"),
                     ("filtered", "filtered_signals"), ("filter_comparison", "filter_comparison"))},
+                "discovery_urls": {name: url_for("chart_file", filename=f"{folder}/{name}.csv")
+                                   for name, _ in DISCOVERY_DOWNLOADS},
                 "signals_json_url": url_for("chart_file", filename=f"{folder}/signals.json")}
 
     @app.route("/", methods=["GET", "POST"])
@@ -307,7 +337,8 @@ def create_app(base_cfg: dict) -> Flask:
             except (ValueError, OSError, RuntimeError) as exc:
                 message, error = str(exc), True
         return render_template_string(PAGE, cfg=cfg, timeframes=TIMEFRAMES, chart=chart, message=message, error=error, csv_link=csv_link,
-                                      health_fields=HEALTH_FIELDS, rearm_modes=REARM_MODES)
+                                      health_fields=HEALTH_FIELDS, rearm_modes=REARM_MODES,
+                                      discovery_switches=DISCOVERY_SWITCHES, discovery_downloads=DISCOVERY_DOWNLOADS)
 
     @app.post("/recalculate")
     def recalculate():

@@ -24,6 +24,7 @@ DEFAULTS = {
     "rearm_channel_fraction": .30, "min_bars_between_signals": 6, "require_new_correction": True,
     "show_rearm_points": True, "show_rearm_level": False, "show_trend_health": True,
     "signal_enabled": True, "signal_mode": "REJECTION_MID", "signal_allowed_states": ["CONFIRMED"],
+    "allowed_forming_health_states": ["HEALTHY"],
     "max_rejection_bars": 3, "min_rejection_distance_atr": .1,
     "mid_touch_tolerance_atr": .1, **CANDLE_FILTERS,
     "enable_max_entry_distance": False, "max_entry_distance_atr": 2.,
@@ -52,16 +53,17 @@ def validate_signal_config(raw: dict | None) -> dict:
         cfg[key] = value
     if cfg["signal_mode"] == "REJECTION":
         cfg["signal_mode"] = "REJECTION_INNER"
-    if cfg["signal_mode"] not in SIGNAL_MODES or cfg["signal_allowed_states"] != ["CONFIRMED"]:
-        raise ValueError("Select a supported signal mode in CONFIRMED")
-    if cfg["rearm_mode"] not in REARM_MODES:
-        raise ValueError("Invalid rearm mode")
-    states = cfg["allowed_health_states"]
-    if isinstance(states, str):
-        states = [state.strip() for state in states.split(",") if state.strip()]
-    if not isinstance(states, (list, tuple)) or not states or any(state not in HEALTH_STATES for state in states):
-        raise ValueError("Select one or more valid Trend Health states")
-    cfg["allowed_health_states"] = list(dict.fromkeys(states))
+    if cfg["signal_mode"] not in SIGNAL_MODES or cfg["rearm_mode"] not in REARM_MODES:
+        raise ValueError("Invalid signal or rearm mode")
+    for field, options in (("signal_allowed_states", ("FORMING", "CONFIRMED")),
+                           ("allowed_health_states", HEALTH_STATES),
+                           ("allowed_forming_health_states", HEALTH_STATES)):
+        states = cfg[field]
+        if isinstance(states, str):
+            states = [state.strip() for state in states.split(",") if state.strip()]
+        if not isinstance(states, (list, tuple)) or not states or any(state not in options for state in states):
+            raise ValueError(f"Select valid states for {field}")
+        cfg[field] = list(dict.fromkeys(states))
     for key, minimum in (("max_rejection_bars", 0), ("signal_snapshot_display_bars", 1),
                          ("min_bars_between_signals", 0), *((key, 1) for key in HEALTH_INTS)):
         cfg[key] = int(cfg[key])
@@ -189,7 +191,8 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
         bounds = geometry(pre, i) if pre is not None else None
         confirmed = (
             pre is not None and active is not None and pre.direction in ("UP", "DOWN")
-            and previous.state == current.state == "CONFIRMED"
+            and previous.state == current.state and current.state in cfg["signal_allowed_states"]
+            and getattr(pre, "structure_start_index", None) == getattr(active, "structure_start_index", None)
             and bool(previous.valid) and bool(current.valid)
             and pd.notna(current.channel_id) and int(current.channel_id) == pre.channel_id
             and _valid_bounds(bounds)
@@ -199,7 +202,8 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
         atr_now = float(atr[i])
 
         context = _health_context(health.get(i, {}))
-        health_pass = not cfg["enable_trend_health_filter"] or context["health_state"] in cfg["allowed_health_states"]
+        allowed_health = cfg["allowed_forming_health_states" if current.state == "FORMING" else "allowed_health_states"]
+        health_pass = not cfg["enable_trend_health_filter"] or context["health_state"] in allowed_health
         if last_signal is not None and (current.channel_id != last_signal["channel_id"] or current.state == "COMPLETED"):
             last_signal = None
             correction_sign = None
@@ -262,7 +266,7 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
             touch = {
                 "event": "TOUCH", "index": i, "time": str(bar.timestamp),
                 "channel_id": pre.channel_id, "version_id": pre.version_id, "side": side,
-                "signal_mode": mode, "price": float(bar.low if sign == 1 else bar.high),
+                "signal_mode": mode, "channel_state": current.state, "price": float(bar.low if sign == 1 else bar.high),
                 "atr_at_touch": atr_now, **_coefficients(pre),
             }
             events.append(touch)
@@ -276,8 +280,13 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
         version = touch_version if cfg["freeze_signal_channel_version"] else pre
         evaluated = geometry(version, i) if version is not None else None
         reason = None
-        if current.state != "CONFIRMED":
-            reason = "CHANNEL_NOT_CONFIRMED"
+        if touch["channel_state"] == "FORMING" and (
+                current.channel_id != touch_version.channel_id or
+                (active is not None and getattr(active, "structure_start_index", None) !=
+                 getattr(touch_version, "structure_start_index", None))):
+            reason = "FORMING_CANDIDATE_REPLACED"
+        elif current.state not in cfg["signal_allowed_states"] or current.state != touch["channel_state"]:
+            reason = "CHANNEL_NOT_CONFIRMED" if touch["channel_state"] == "CONFIRMED" else "CHANNEL_STATE_CHANGED"
         elif not confirmed or pre.channel_id != touch_version.channel_id or not _valid_bounds(evaluated):
             reason = "CHANNEL_CHANGED_OR_INVALID"
         else:
@@ -304,6 +313,11 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
                         "rearm_channel_width": width, "rearm_required_distance": required,
                         "bars_since_previous_signal": i - last_signal["signal_index"] if last_signal else None,
                         "price_distance_from_previous_signal": abs(float(bar.close) - last_signal["signal_price"]) if last_signal else None,
+                        "channel_state_at_signal": current.state,
+                        "structure_start_index": getattr(version, "structure_start_index", None),
+                        "channel_age_bars": i - getattr(version, "structure_start_index", i),
+                        "high_pivots_count": getattr(version, "high_pivots_count", None),
+                        "low_pivots_count": getattr(version, "low_pivots_count", None),
                         "signal_id": len(signals) + 1, "channel_id": version.channel_id,
                         "channel_version_id": version.version_id, "touch_version_id": touch_version.version_id,
                         "channel_direction": version.direction, "signal_type": side, "signal_mode": mode,

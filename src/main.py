@@ -305,8 +305,12 @@ def cmd_compound(cfg: dict, instrument: str, months: int = 6, selected_model: st
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="OKX neutral-grid historical backtester")
-    parser.add_argument("command", nargs="?", choices=["download", "run", "study", "monthly", "compound", "chart", "compare", "serve", "test"], default="run")
+    parser.add_argument("command", nargs="?", choices=["download", "run", "study", "monthly", "compound", "chart", "compare", "discover", "serve", "test"], default="run")
     parser.add_argument("--config")
+    parser.add_argument("--discovery-mode", choices=["one_at_a_time", "combinations", "matrix"], default="one_at_a_time")
+    parser.add_argument("--discovery-factors", nargs="+", choices=[
+        "deviation", "depth", "max_structure_violations", "max_channel_slope_ratio", "stability_lambda"])
+    parser.add_argument("--max-breakout-pending-bars", type=int)
     parser.add_argument("--instrument", help="Override configured instrument")
     parser.add_argument("--model", choices=["high_first", "low_first", "conservative"])
     parser.add_argument("--factor", choices=["lookback_hours", "grid_count", "boundary_extension_pct", "cooldown_minutes", "analysis_timeframe"])
@@ -360,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "test":
         import pytest
         return int(pytest.main(["-q", "tests"]))
-    if args.command in ("chart", "compare", "serve"):
+    if args.command in ("chart", "compare", "discover", "serve"):
         from .charting import create_chart, load_chart_config, validate_chart_config
         cfg = load_chart_config(args.config or "configs/chart.yaml")
         for field, value in (("instrument", args.instrument), ("timeframe", args.timeframe), ("start_date", args.start_date), ("end_date", args.end_date)):
@@ -384,13 +388,21 @@ def main(argv: list[str] | None = None) -> int:
                 cfg["channel"][new] = value
         if args.channel_view is not None:
             cfg["channel"]["view_mode"] = args.channel_view
+        if args.max_breakout_pending_bars is not None:
+            cfg["channel"]["max_breakout_pending_bars"] = args.max_breakout_pending_bars
         validate_chart_config(cfg)
         if args.command == "chart":
             print(json.dumps(create_chart(cfg), indent=2, ensure_ascii=False))
+        elif args.command == "discover":
+            from .charting import download_chart_data
+            from .channel_discovery import research_channels
+            frame, _ = download_chart_data(cfg)
+            out = Path(cfg["data"]["results_dir"]) / "discovery" / args.discovery_mode
+            result = research_channels(frame, cfg, out, args.discovery_mode, args.discovery_factors)
+            print(json.dumps({"csv": str(out / "parameter_comparison.csv"), "configurations": len(result)}, ensure_ascii=False))
         elif args.command == "compare":
             from .charting import download_chart_data
             from .channel_comparison import compare_channels
-            from pathlib import Path
             frame, _ = download_chart_data(cfg)
             path = Path(cfg["data"]["results_dir"]) / "charts" / "parameter_comparison.csv"
             comparison = compare_channels(frame, cfg, path)

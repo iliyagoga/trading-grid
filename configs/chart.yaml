@@ -57,6 +57,17 @@ channel:
   evaluation_horizon: 24
   max_lookback_bars: null
   view_mode: ALL_CHANNELS
+  parallel_candidates: true
+  candidate_weights: {structure: 0.35, fit: 0.25, sample: 0.15, position: 0.15, shape: 0.10}
+  max_breakout_pending_bars: null
+  channel_forecast_horizons: [12, 24, 48, 72, 168]
+  late_confirmation_bars: 24
+  show_forming_channels: true
+  show_confirmed_channels: true
+  show_rejected_candidates: false
+  show_detection_events: true
+  show_forming_signals: true
+  show_confirmed_signals: true
 
 signals:
   signal_enabled: true
@@ -86,6 +97,7 @@ signals:
   show_cancellations: true
   enable_trend_health_filter: true
   allowed_health_states: [HEALTHY]
+  allowed_forming_health_states: [HEALTHY]
   health_structure_lookback: 6
   health_min_structure_strength: 0.67
   health_price_lookback: 48
@@ -104,7 +116,7 @@ signals:
   bounce_weight: 0.20
   health_healthy_threshold: 0.75
   health_weakening_threshold: 0.50
-  enable_adaptive_rearm: true
+  enable_adaptive_rearm: false
   rearm_mode: HYBRID
   rearm_channel_fraction: 0.30
   min_bars_between_signals: 6

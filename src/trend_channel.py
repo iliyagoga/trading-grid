@@ -167,8 +167,8 @@ def _pivot_record(pivot: dict) -> dict:
             "confirmed_at": str(pivot.get("confirmed_at", "")), "classification": str(pivot["classification"])}
 
 
-def _structure_suffix(confirmed: list[dict], direction: str, current_index: int, max_violations: int,
-                      max_lookback_bars: int | None, excluded_starts: set[int] | None = None) -> tuple[list[dict], int, int] | None:
+def _structure_candidates(confirmed: list[dict], direction: str, current_index: int, max_violations: int,
+                      max_lookback_bars: int | None, excluded_starts: set[int] | None = None, rejected: list | None = None):
     """Find the earliest causally established trend, starting at its turning pivot.
 
     The seed may be unclassified (or countertrend), but it cannot itself
@@ -199,8 +199,18 @@ def _structure_suffix(confirmed: list[dict], direction: str, current_index: int,
                     valid = False
                     break
         if valid and stage == 2:
-            return selected, violations, sum(p["classification"] in supports for p in selected)
-    return None
+            yield selected, violations, sum(p["classification"] in supports for p in selected[1:])
+        elif rejected is not None:
+            rejected.append((selected, violations, "STRUCTURE_VIOLATIONS" if stage == 2 else "SEED_NOT_ESTABLISHED"))
+
+
+def _structure_suffix(confirmed, direction, current_index, max_violations, max_lookback_bars, excluded_starts=None):
+    return next(_structure_candidates(confirmed, direction, current_index, max_violations,
+                                      max_lookback_bars, excluded_starts), None)
+
+
+CANDIDATE_WEIGHTS = {"structure": .35, "fit": .25, "sample": .15, "position": .15, "shape": .10}
+
 
 
 def crossing_index(version: ChannelVersion) -> float | None:
@@ -260,7 +270,11 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
                         freeze_channel_during_breakout: bool = True,
                         calculation_end: int | None = None,
                         geometry_horizon_bars: int = 24, min_channel_width_atr: float = 0.25,
-                        max_channel_slope_ratio: float = 5.0) -> tuple[list[ChannelVersion], pd.DataFrame]:
+                        max_channel_slope_ratio: float = 5.0, *,
+                        parallel_candidates: bool = False, candidate_weights: dict | None = None,
+                        max_breakout_pending_bars: int | None = None,
+                        diagnostics: dict | None = None, classified_pivots: pd.DataFrame | None = None,
+                        precomputed_atr=None) -> tuple[list[ChannelVersion], pd.DataFrame]:
     if min_high_pivots < 3 or min_low_pivots < 3 or forming_min_high_pivots < 2 or forming_min_low_pivots < 2 or forming_min_high_pivots > min_high_pivots or forming_min_low_pivots > min_low_pivots:
         raise ValueError("invalid forming/confirmed pivot counts")
     if max_structure_violations < 0 or (max_lookback_bars is not None and max_lookback_bars < 1) or not 0 < weight_decay <= 1:
@@ -277,9 +291,16 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
     calculation_end = len(ordered) if calculation_end is None else min(calculation_end, len(ordered))
     if calculation_end < 1:
         raise ValueError("calculation_end")
-    atr_values = _atr(ordered, atr_period)
+    atr_values = _atr(ordered, atr_period) if precomputed_atr is None else precomputed_atr
     times = pd.to_datetime(ordered.timestamp, utc=True)
-    events = classify_pivots(ordered, pivots, atr_period, equal_pivot_atr_tolerance).to_dict("records")
+    if classified_pivots is None:
+        classified_pivots = classify_pivots(ordered, pivots, atr_period, equal_pivot_atr_tolerance)
+    events = classified_pivots.to_dict("records")
+    weights = {**CANDIDATE_WEIGHTS, **(candidate_weights or {})}
+    candidates_log = None if diagnostics is None else diagnostics.setdefault("candidates", [])
+    breakout_log = None if diagnostics is None else diagnostics.setdefault("breakouts", [])
+    if max_breakout_pending_bars is not None and max_breakout_pending_bars < 1:
+        raise ValueError("max_breakout_pending_bars must be positive")
     confirmed: list[dict] = []
     versions: list[ChannelVersion] = []
     rows = []
@@ -287,7 +308,6 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
     active: ChannelVersion | None = None
     last_valid: ChannelVersion | None = None
     active_channel_id: int | None = None
-    previous_direction: str | None = None
     channel_sequence = 0
     runtime_state = "SEARCHING"
     pending_snapshot: ChannelVersion | None = None
@@ -307,38 +327,120 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
 
     def finish_previous(version: ChannelVersion | None, i: int, reason: str) -> None:
         if version is not None and versions and versions[-1].version_id == version.version_id:
-            versions[-1] = replace(versions[-1], state="COMPLETED", completed_at_index=i,
-                                   breakout_reason=reason, active_until_index=i)
+            versions[-1] = replace(versions[-1], completed_at_index=i,
+                                   breakout_reason=reason, active_until_index=min(versions[-1].active_until_index, i))
             retired_seeds[version.direction].add(version.structure_start_index)
 
+    def reset_pending():
+        nonlocal pending_snapshot, pending_started, pending_direction, pending_count, pending_max_distance, pending_atr, breakout_sustained
+        pending_snapshot = pending_started = pending_direction = pending_atr = None
+        pending_count = 0
+        pending_max_distance = 0.
+        breakout_sustained = False
+
+    def retire(i, reason):
+        nonlocal last_valid, active_channel_id, runtime_state
+        previous = active or last_valid
+        close_active(i)
+        finish_previous(previous, i, reason)
+        last_valid = None
+        active_channel_id = None
+        runtime_state = "SEARCHING"
+        reset_pending()
+
+    def evaluate_candidate(direction, selected, violations, supporting, i, previous_fit=None):
+        highs = [p for p in selected if p["kind"] == "HIGH"]
+        lows = [p for p in selected if p["kind"] == "LOW"]
+        start = selected[0]["index"]
+        record = {"index": i, "time": times.iloc[i].isoformat(), "direction": direction,
+                  "structure_start_index": start, "age_bars": i - start, "violations": violations,
+                  "high_count": len(highs), "low_count": len(lows), "geometry_valid": None,
+                  "structure_strength": supporting / max(len(selected) - 1, 1),
+                  "confirmation_reason": None, "reason": None, "selected": False,
+                  "phase": "ADAPTATION" if previous_fit is not None else "SEARCH"}
+        can_confirm = len(highs) >= min_high_pivots and len(lows) >= min_low_pivots
+        if not can_confirm:
+            record["confirmation_reason"] = "INSUFFICIENT_CONFIRMED_PIVOTS"
+        if len(highs) < forming_min_high_pivots or len(lows) < forming_min_low_pivots:
+            record["reason"] = "INSUFFICIENT_FORMING_PIVOTS"
+            return record, None
+        atr = float(atr_values[i])
+        baseline_high, baseline_low = fit_regression(highs, weight_decay), fit_regression(lows, weight_decay)
+        high_fit, low_fit = baseline_high, baseline_low
+        if regression_mode == "STABLE_WLS" and previous_fit is not None:
+            def stabilize(points, previous):
+                return stable_fit(points, weight_decay, previous, start, previous_fit.formed_index,
+                                  atr, stability_lambda, stability_anchor_count, stability_anchor_weight_start,
+                                  stability_anchor_weight_end, enable_geometry_constraints, max_origin_shift_atr,
+                                  max_historical_shift_atr, max_slope_change_atr)
+            high_fit = stabilize(highs, (previous_fit.k_high, previous_fit.b_high))
+            low_fit = stabilize(lows, (previous_fit.k_low, previous_fit.b_low))
+        def zone(points, fit):
+            return zone_half_width(zone_mode, atr, zone_atr_multiplier,
+                                   residual_width(points, fit["slope"], fit["intercept"], residual_metric), residual_scale)
+        upper, lower = zone(highs, high_fit), zone(lows, low_fit)
+        geometry_ok = channel_geometry_valid(direction, high_fit, low_fit, start, i, atr, upper, lower,
+                                             geometry_horizon_bars, min_channel_width_atr, max_channel_slope_ratio)
+        upper_mid = high_fit["slope"] * i + high_fit["intercept"]
+        lower_mid = low_fit["slope"] * i + low_fit["intercept"]
+        close = float(ordered.close.iloc[i])
+        width = upper_mid - lower_mid - upper - lower
+        outside = max(lower_mid - lower - close, close - upper_mid - upper, 0)
+        min_slope, max_slope = sorted((abs(high_fit["slope"]), abs(low_fit["slope"])))
+        ratio = max_slope / min_slope if min_slope else None
+        scale = atr if math.isfinite(atr) and atr > 0 else None
+        errors = [fit["rmse"] / scale if scale else None for fit in (high_fit, low_fit)]
+        record.update(geometry_valid=geometry_ok, r2_high=high_fit["r2"], r2_low=low_fit["r2"],
+                      rmse_high_atr=errors[0], rmse_low_atr=errors[1], slope_ratio=ratio, width=width,
+                      price_position=(close - lower_mid - lower) / width if width > 0 else None,
+                      outside_distance_atr=outside / scale if scale else None, price_inside=outside == 0,
+                      k_high=high_fit["slope"], b_high=high_fit["intercept"],
+                      k_low=low_fit["slope"], b_low=low_fit["intercept"])
+        if not geometry_ok:
+            minimum_width = min_channel_width_atr * (scale or 0)
+            if not directional_slopes_valid(direction, high_fit["slope"], low_fit["slope"], atr, i - start):
+                reason = "INVALID_SLOPE_DIRECTION"
+            elif ratio is None or min_slope <= 1e-12 or ratio > max_channel_slope_ratio:
+                reason = "SLOPE_RATIO_EXCEEDED"
+            else:
+                reason = "ZONE_CROSSING_OR_WIDTH" if width <= minimum_width else "HISTORICAL_OR_PROJECTED_WIDTH"
+            record.update(reason=reason, confirmation_reason=record["confirmation_reason"] or reason)
+            return record, None
+        score_parts = {
+            "structure": record["structure_strength"],
+            "fit": 1 / (1 + sum(errors) / 2) if scale else 0,
+            "sample": min(1., min(len(highs), len(lows)) / (max(min_high_pivots, min_low_pivots) + 2)),
+            "position": 1 / (1 + outside / (scale or max(width, 1e-12))),
+            "shape": 1 / ratio,
+        }
+        record["score"] = sum(weights[key] * value for key, value in score_parts.items()) / sum(weights.values())
+        return record, (highs, lows, high_fit, low_fit, baseline_high, baseline_low, upper, lower,
+                        "CONFIRMED" if can_confirm else "FORMING")
+
     for i, timestamp in enumerate(times):
-        completed_view = None
+        breakout_row = None
         # A crossing is a property of the fit, not proof that the structure ended.
         if i < calculation_end and active is not None and active.crossing_index is not None and i >= active.crossing_index - 1e-12:
             close_active(i)
             runtime_state = "SEARCHING"
             # Keep channel_id, last valid coefficients, and confirmed pivots.
             active = None
-        if i < calculation_end and active is not None and active.state == "CONFIRMED":
+        if i < calculation_end and (pending_snapshot is not None or (active is not None and active.state == "CONFIRMED")):
             reference = pending_snapshot or active
             bounds = geometry(reference, i)
             close = float(ordered.close.iloc[i])
             direction = "UP" if close > bounds["upper_outer"] else "DOWN" if close < bounds["lower_outer"] else None
             if pending_snapshot is not None and direction != pending_direction:
-                pending_snapshot = None
-                pending_started = None
-                pending_direction = None
-                pending_count = 0
-                pending_max_distance = 0.0
-                pending_atr = None
-                breakout_sustained = False
-                active = replace(active, breakout_started_at_index=None, breakout_direction=None,
-                                 breakout_atr=None, breakout_max_distance=0.0,
-                                 breakout_consecutive_closes=0, breakout_snapshot=None)
-                versions[-1] = active
-                runtime_state = active.state
-                bounds = geometry(active, i)
-                direction = "UP" if close > bounds["upper_outer"] else "DOWN" if close < bounds["lower_outer"] else None
+                reset_pending()
+                runtime_state = active.state if active is not None else "SEARCHING"
+                direction = None
+                if active is not None:
+                    active = replace(active, breakout_started_at_index=None, breakout_direction=None,
+                                     breakout_atr=None, breakout_max_distance=0.0,
+                                     breakout_consecutive_closes=0, breakout_snapshot=None)
+                    versions[-1] = active
+                    bounds = geometry(active, i)
+                    direction = "UP" if close > bounds["upper_outer"] else "DOWN" if close < bounds["lower_outer"] else None
             if direction is not None:
                 distance = close - bounds["upper_outer"] if direction == "UP" else bounds["lower_outer"] - close
                 if pending_snapshot is None:
@@ -355,189 +457,190 @@ def build_channel_state(candles: pd.DataFrame, pivots: pd.DataFrame, min_high_pi
                 else:
                     pending_count += 1
                     pending_max_distance = max(pending_max_distance, distance)
-                    snapshot = active.breakout_snapshot
+                    snapshot = {key: getattr(reference, key) for key in ("k_high", "b_high", "k_low", "b_low",
+                                                                           "upper_zone_half_width", "lower_zone_half_width")}
                 runtime_state = "BREAKOUT_PENDING"
-                active = replace(active, breakout_started_at_index=pending_started, breakout_direction=direction,
-                                 breakout_atr=pending_atr, breakout_max_distance=pending_max_distance,
-                                 breakout_consecutive_closes=pending_count, breakout_snapshot=snapshot)
-                versions[-1] = active
+                if active is not None:
+                    active = replace(active, breakout_started_at_index=pending_started, breakout_direction=direction,
+                                     breakout_atr=pending_atr, breakout_max_distance=pending_max_distance,
+                                     breakout_consecutive_closes=pending_count, breakout_snapshot=snapshot)
+                    versions[-1] = active
                 if pending_count >= breakout_confirmation_bars and pending_atr is not None and distance > breakout_distance_atr * pending_atr:
                     breakout_sustained = True
-        # Confirmed pivots must continue to arrive during a pending breakout.
+                reached_limit = (max_breakout_pending_bars is not None
+                                 and pending_count >= max_breakout_pending_bars and breakout_sustained)
+                if breakout_log is not None:
+                    breakout_row = {"index": i, "time": timestamp.isoformat(), "channel_id": reference.channel_id,
+                                    "version_id": reference.version_id, "direction": direction,
+                                    "duration_bars": i - pending_started + 1, "consecutive_closes": pending_count,
+                                    "distance": distance, "distance_atr": distance / pending_atr if pending_atr else None,
+                                    "max_distance": pending_max_distance, "conditions_met": breakout_sustained,
+                                    "reason": "PENDING_LIMIT" if reached_limit else
+                                    "WAITING_FOR_PIVOT_OR_REPLACEMENT" if breakout_sustained else "BREAKOUT_NOT_CONFIRMED"}
+                    breakout_log.append(breakout_row)
+                if reached_limit:
+                    retire(i, "breakout_pending_limit")
+        # Process all confirmations visible at this candle close.
+        first_cursor = cursor
         while i < calculation_end and cursor < len(events) and int(events[cursor]["confirmed_index"]) <= i:
-            previous_version = active or last_valid
             confirmed.append(_pivot_record(events[cursor]))
             cursor += 1
-            eligible = confirmed
-            candidates = {direction: _structure_suffix(eligible, direction, i, max_structure_violations, max_lookback_bars,
-                                                        retired_seeds[direction])
-                          for direction in ("UP", "DOWN")}
-            if previous_direction is not None and candidates[previous_direction] is not None:
-                direction = previous_direction
+        if cursor != first_cursor:
+            previous_version = active or last_valid
+            locked = previous_version is not None and previous_version.state == "CONFIRMED"
+            found = []
+            raw = {}
+            for proposed_direction in ("UP", "DOWN"):
+                rejected = [] if candidates_log is not None else None
+                search = _structure_candidates(confirmed, proposed_direction, i, max_structure_violations,
+                                               max_lookback_bars, retired_seeds[proposed_direction], rejected)
+                raw[proposed_direction] = list(search) if parallel_candidates else list(filter(None, [next(search, None)]))
+                if candidates_log is not None:
+                    if not raw[proposed_direction] and not rejected:
+                        candidates_log.append({"index": i, "time": timestamp.isoformat(), "direction": proposed_direction,
+                                               "reason": "NO_STRUCTURE_START", "confirmation_reason": "NO_STRUCTURE_START"})
+                    for proposed, violations, reason in rejected:
+                        candidates_log.append({"index": i, "time": timestamp.isoformat(), "direction": proposed_direction,
+                                               "structure_start_index": proposed[0]["index"], "violations": violations,
+                                               "high_count": sum(p["kind"] == "HIGH" for p in proposed),
+                                               "low_count": sum(p["kind"] == "LOW" for p in proposed),
+                                               "reason": reason, "confirmation_reason": reason, "selected": False})
+            locked_choice = None
+            locked_violations = 0
+            if locked:
+                direction = previous_version.direction
+                start = previous_version.structure_start_index
+                seed = [p for p in confirmed if p["index"] >= start]
+                opposite = {"LH", "LL"} if direction == "UP" else {"HH", "HL"}
+                support = {"HH", "HL"} if direction == "UP" else {"LH", "LL"}
+                locked_violations = violations = sum(p["classification"] in opposite for p in seed[3:])
+                if violations <= max_structure_violations:
+                    reference = (pending_snapshot if freeze_channel_during_breakout and pending_snapshot is not None
+                                 else previous_version)
+                    record, fit = evaluate_candidate(direction, seed, violations,
+                                                     sum(p["classification"] in support for p in seed[1:]), i, reference)
+                    if candidates_log is not None:
+                        candidates_log.append(record)
+                    if fit is not None:
+                        locked_choice = (record, fit, reference)
+                elif candidates_log is not None:
+                    candidates_log.append({"index": i, "time": timestamp.isoformat(), "direction": direction,
+                                           "structure_start_index": start, "violations": violations, "phase": "ADAPTATION",
+                                           "reason": "LOCKED_STRUCTURE_VIOLATIONS"})
+            if not locked or (breakout_sustained and (locked_choice is None or not locked_choice[0]["price_inside"])):
+                for proposed_direction, possibilities in raw.items():
+                    for proposed, violations, supporting in possibilities:
+                        record, fit = evaluate_candidate(proposed_direction, proposed, violations, supporting, i)
+                        if candidates_log is not None:
+                            candidates_log.append(record)
+                        if fit is None:
+                            continue
+                        if locked and (record["structure_start_index"] <= previous_version.structure_start_index
+                                       or fit[-1] != "CONFIRMED" or not record["price_inside"]):
+                            record["reason"] = "REPLACEMENT_NOT_READY"
+                            continue
+                        found.append((record, fit, None))
+            elif candidates_log is not None:
+                for proposed_direction, possibilities in raw.items():
+                    for proposed, violations, _ in possibilities:
+                        candidates_log.append({"index": i, "time": timestamp.isoformat(), "direction": proposed_direction,
+                                               "structure_start_index": proposed[0]["index"], "violations": violations,
+                                               "high_count": sum(p["kind"] == "HIGH" for p in proposed),
+                                               "low_count": sum(p["kind"] == "LOW" for p in proposed),
+                                               "reason": "ACTIVE_CONFIRMED_CHANNEL"})
+            if found:
+                if parallel_candidates:
+                    best = max(found, key=lambda item: (item[1][-1] == "CONFIRMED", item[0]["score"],
+                                                        item[0]["high_count"] + item[0]["low_count"],
+                                                        -item[0]["structure_start_index"]))
+                else:
+                    best = max(found, key=lambda item: (previous_version is not None and item[0]["direction"] == previous_version.direction,
+                                                        item[0]["high_count"] + item[0]["low_count"]))
             else:
-                viable = [(direction, candidate) for direction, candidate in candidates.items() if candidate is not None]
-                direction = max(viable, key=lambda item: (len(item[1][0]), item[1][2]))[0] if viable else None
-            if direction is None:
-                if breakout_sustained and previous_version is not None and previous_version.state == "CONFIRMED":
+                best = locked_choice
+            for record, _, _ in found:
+                if record is not best[0]:
+                    record["reason"] = "LOWER_RANK"
+                    if record["confirmation_reason"] is None:
+                        record["confirmation_reason"] = "LOWER_RANK"
+            if best is None:
+                if locked and breakout_sustained and locked_violations > max_structure_violations:
+                    retire(i, "confirmed_breakout_and_structure_destroyed")
+                    if breakout_row is not None:
+                        breakout_row["reason"] = "STRUCTURE_DESTROYED"
+                elif not locked:
                     close_active(i)
-                    finish_previous(previous_version, i, "confirmed_breakout_and_structure_destroyed")
-                    active = None
-                    last_valid = None
-                    previous_direction = None
-                    active_channel_id = None
                     runtime_state = "SEARCHING"
-                    pending_snapshot = None
-                    pending_started = None
-                    pending_direction = None
-                    pending_count = 0
-                    breakout_sustained = False
-                continue
-            selected, violations, _ = candidates[direction]
-            highs = [p for p in selected if p["kind"] == "HIGH"]
-            lows = [p for p in selected if p["kind"] == "LOW"]
-            direction_changed = previous_direction is not None and direction != previous_direction
-            if len(highs) < forming_min_high_pivots or len(lows) < forming_min_low_pivots:
-                continue
-            start_index = min(p["index"] for p in selected)
-            previous_fit = previous_version if previous_version is not None and not direction_changed and active_channel_id == previous_version.channel_id and previous_version.state == "CONFIRMED" else None
-            if freeze_channel_during_breakout and pending_snapshot is not None and previous_fit is not None:
-                previous_fit = pending_snapshot
-            atr_now = float(atr_values[i])
-            baseline_high = fit_regression(highs, weight_decay)
-            baseline_low = fit_regression(lows, weight_decay)
-            if regression_mode == "STABLE_WLS" and previous_fit is not None:
-                high_fit = stable_fit(highs, weight_decay, (previous_fit.k_high, previous_fit.b_high), start_index,
-                                      previous_fit.formed_index, atr_now, stability_lambda, stability_anchor_count,
-                                      stability_anchor_weight_start, stability_anchor_weight_end, enable_geometry_constraints,
-                                      max_origin_shift_atr, max_historical_shift_atr, max_slope_change_atr)
-                low_fit = stable_fit(lows, weight_decay, (previous_fit.k_low, previous_fit.b_low), start_index,
-                                     previous_fit.formed_index, atr_now, stability_lambda, stability_anchor_count,
-                                     stability_anchor_weight_start, stability_anchor_weight_end, enable_geometry_constraints,
-                                     max_origin_shift_atr, max_historical_shift_atr, max_slope_change_atr)
             else:
-                high_fit, low_fit = baseline_high, baseline_low
-            upper_half = zone_half_width(zone_mode, atr_now, zone_atr_multiplier,
-                                         residual_width(highs, high_fit["slope"], high_fit["intercept"], residual_metric), residual_scale)
-            lower_half = zone_half_width(zone_mode, atr_now, zone_atr_multiplier,
-                                         residual_width(lows, low_fit["slope"], low_fit["intercept"], residual_metric), residual_scale)
-            geometry_ok = channel_geometry_valid(direction, high_fit, low_fit, start_index, i, atr_now,
-                                                 upper_half, lower_half, geometry_horizon_bars,
-                                                 min_channel_width_atr, max_channel_slope_ratio)
-            close_price = float(ordered.close.iloc[i])
-            fit_contains_price = (low_fit["slope"] * i + low_fit["intercept"] - lower_half <= close_price <=
-                                  high_fit["slope"] * i + high_fit["intercept"] + upper_half)
-            replacement = False
-            if breakout_sustained and previous_version is not None and previous_version.state == "CONFIRMED" and (not geometry_ok or not fit_contains_price):
-                # Search in parallel from the first breakout; the original
-                # structure remains available until this candidate qualifies.
-                recent = confirmed
-                for proposed_direction in (direction, "DOWN" if direction == "UP" else "UP"):
-                    candidate = _structure_suffix(recent, proposed_direction, i, max_structure_violations,
-                                                  max_lookback_bars, retired_seeds[proposed_direction])
-                    if candidate is None:
-                        continue
-                    proposed, proposed_violations, _ = candidate
-                    proposed_highs = [p for p in proposed if p["kind"] == "HIGH"]
-                    proposed_lows = [p for p in proposed if p["kind"] == "LOW"]
-                    if len(proposed_highs) < min_high_pivots or len(proposed_lows) < min_low_pivots:
-                        continue
-                    candidate_high = fit_regression(proposed_highs, weight_decay)
-                    candidate_low = fit_regression(proposed_lows, weight_decay)
-                    candidate_upper = zone_half_width(zone_mode, atr_now, zone_atr_multiplier,
-                                                      residual_width(proposed_highs, candidate_high["slope"], candidate_high["intercept"], residual_metric), residual_scale)
-                    candidate_lower = zone_half_width(zone_mode, atr_now, zone_atr_multiplier,
-                                                      residual_width(proposed_lows, candidate_low["slope"], candidate_low["intercept"], residual_metric), residual_scale)
-                    candidate_start = min(p["index"] for p in proposed)
-                    if candidate_start <= previous_version.structure_start_index:
-                        continue
-                    if not channel_geometry_valid(proposed_direction, candidate_high, candidate_low, candidate_start, i,
-                                                  atr_now, candidate_upper, candidate_lower, geometry_horizon_bars,
-                                                  min_channel_width_atr, max_channel_slope_ratio):
-                        continue
-                    if not (candidate_low["slope"] * i + candidate_low["intercept"] - candidate_lower <= close_price <=
-                            candidate_high["slope"] * i + candidate_high["intercept"] + candidate_upper):
-                        continue
-                    selected, violations, direction = proposed, proposed_violations, proposed_direction
-                    highs, lows, start_index = proposed_highs, proposed_lows, candidate_start
-                    high_fit, low_fit = candidate_high, candidate_low
-                    baseline_high, baseline_low = candidate_high, candidate_low
-                    upper_half, lower_half = candidate_upper, candidate_lower
-                    previous_fit = None
-                    geometry_ok = True
-                    replacement = True
-                    break
-            if not geometry_ok:
-                close_active(i)
-                active = None
-                runtime_state = "SEARCHING"
-                continue
-            state = "CONFIRMED" if (previous_version is not None and previous_version.state == "CONFIRMED" and not direction_changed) or (len(highs) >= min_high_pivots and len(lows) >= min_low_pivots) else "FORMING"
-            replace_forming = direction_changed and previous_version is not None and previous_version.state == "FORMING" and state == "CONFIRMED"
-            if direction_changed and (state != "CONFIRMED" or (not breakout_sustained and not replace_forming)) and not replacement:
-                continue
-            if direction_changed or replacement:
-                close_active(i)
-                if not replace_forming:
-                    finish_previous(previous_version, i, "confirmed_breakout_and_new_channel")
-                active_channel_id = None
-                last_valid = None
-                pending_snapshot = None
-                pending_started = None
-                pending_direction = None
-                pending_count = 0
-                breakout_sustained = False
-            else:
-                close_active(i)
-            previous_direction = direction
-            if active_channel_id is None:
-                channel_sequence += 1
-                active_channel_id = channel_sequence
-            high_inside = sum(abs(p["price"] - (high_fit["slope"] * p["index"] + high_fit["intercept"])) <= upper_half for p in highs)
-            low_inside = sum(abs(p["price"] - (low_fit["slope"] * p["index"] + low_fit["intercept"])) <= lower_half for p in lows)
-            width_atr = (upper_half + lower_half) / atr_now if np.isfinite(atr_now) and atr_now > 0 else None
-            version = ChannelVersion(len(versions) + 1, active_channel_id, i, timestamp.isoformat(), len(ordered), direction, state,
-                                     start_index, times.iloc[start_index].isoformat(), violations, highs.copy(), lows.copy(),
-                                     high_fit["weights"], low_fit["weights"],
-                                     high_fit["slope"], high_fit["intercept"], high_fit["r2"], high_fit["weighted_r2"], high_fit["rmse"], len(highs),
-                                     low_fit["slope"], low_fit["intercept"], low_fit["r2"], low_fit["weighted_r2"], low_fit["rmse"], len(lows),
-                                     regression_mode, weight_decay, None, upper_half, lower_half, zone_mode,
-                                     zone_atr_multiplier, residual_metric, residual_scale,
-                                     atr_now if np.isfinite(atr_now) else None,
-                                     100 * high_inside / len(highs), 100 * low_inside / len(lows),
-                                     len(highs) + len(lows) - high_inside - low_inside, width_atr,
-                                     None,
-                                     {k: v for k, v in high_fit.items() if k in ("data_loss", "stability_loss", "anchor_indices", "anchor_weights", "slope_change", "slope_change_atr", "origin_shift_atr", "end_shift_atr", "mean_historical_shift_atr", "max_historical_shift_atr")} if previous_fit is not None and regression_mode == "STABLE_WLS" else None,
-                                     {k: v for k, v in low_fit.items() if k in ("data_loss", "stability_loss", "anchor_indices", "anchor_weights", "slope_change", "slope_change_atr", "origin_shift_atr", "end_shift_atr", "mean_historical_shift_atr", "max_historical_shift_atr")} if previous_fit is not None and regression_mode == "STABLE_WLS" else None,
-                                     {"slope": baseline_high["slope"], "intercept": baseline_high["intercept"]},
-                                     {"slope": baseline_low["slope"], "intercept": baseline_low["intercept"]},
-                                     high_fit["data_loss"], low_fit["data_loss"])
-            active = replace(version, crossing_index=crossing_index(version))
-            if pending_snapshot is not None:
-                active = replace(active, breakout_started_at_index=pending_started,
-                                 breakout_direction=pending_direction, breakout_atr=pending_atr,
-                                 breakout_max_distance=pending_max_distance,
-                                 breakout_consecutive_closes=pending_count,
-                                 breakout_snapshot=pending_snapshot.breakout_snapshot)
-            versions.append(active)
-            last_valid = active
-            if pending_snapshot is not None and state == "CONFIRMED":
-                # The new confirmed fit may absorb the breakout; otherwise retain
-                # pending status and keep looking for a replacement structure.
-                bounds = geometry(active, i)
-                price = float(ordered.close.iloc[i])
-                if bounds["lower_outer"] <= price <= bounds["upper_outer"]:
-                    pending_snapshot = None
-                    pending_started = None
-                    pending_direction = None
-                    pending_count = 0
-                    breakout_sustained = False
-                    active = replace(active, breakout_started_at_index=None, breakout_direction=None,
-                                     breakout_atr=None, breakout_max_distance=0.0,
-                                     breakout_consecutive_closes=0, breakout_snapshot=None)
-                    versions[-1] = active
-            if pending_snapshot is None:
-                runtime_state = state
-        shown = completed_view or active
+                record, fit, previous_fit = best
+                record["selected"] = True
+                direction, start_index, violations = (record[key] for key in ("direction", "structure_start_index", "violations"))
+                highs, lows, high_fit, low_fit, baseline_high, baseline_low, upper_half, lower_half, state = fit
+                if locked and previous_fit is None:
+                    retire(i, "confirmed_breakout_and_new_channel")
+                    if breakout_row is not None:
+                        breakout_row["reason"] = "REPLACEMENT_CONFIRMED"
+                elif previous_version is not None and (direction != previous_version.direction or
+                        (parallel_candidates and start_index != previous_version.structure_start_index)):
+                    close_active(i)
+                    active_channel_id = None
+                    last_valid = None
+                else:
+                    close_active(i)
+                if active_channel_id is None:
+                    channel_sequence += 1
+                    active_channel_id = channel_sequence
+                atr_now = float(atr_values[i])
+                high_inside = sum(abs(p["price"] - (high_fit["slope"] * p["index"] + high_fit["intercept"])) <= upper_half for p in highs)
+                low_inside = sum(abs(p["price"] - (low_fit["slope"] * p["index"] + low_fit["intercept"])) <= lower_half for p in lows)
+                width_atr = (upper_half + lower_half) / atr_now if np.isfinite(atr_now) and atr_now > 0 else None
+                version = ChannelVersion(len(versions) + 1, active_channel_id, i, timestamp.isoformat(), len(ordered), direction, state,
+                                         start_index, times.iloc[start_index].isoformat(), violations, highs.copy(), lows.copy(),
+                                         high_fit["weights"], low_fit["weights"],
+                                         high_fit["slope"], high_fit["intercept"], high_fit["r2"], high_fit["weighted_r2"], high_fit["rmse"], len(highs),
+                                         low_fit["slope"], low_fit["intercept"], low_fit["r2"], low_fit["weighted_r2"], low_fit["rmse"], len(lows),
+                                         regression_mode if previous_fit is not None else "WLS", weight_decay, None, upper_half, lower_half, zone_mode,
+                                         zone_atr_multiplier, residual_metric, residual_scale,
+                                         atr_now if np.isfinite(atr_now) else None,
+                                         100 * high_inside / len(highs), 100 * low_inside / len(lows),
+                                         len(highs) + len(lows) - high_inside - low_inside, width_atr,
+                                         None,
+                                         {k: v for k, v in high_fit.items() if k in ("data_loss", "stability_loss", "anchor_indices", "anchor_weights", "slope_change", "slope_change_atr", "origin_shift_atr", "end_shift_atr", "mean_historical_shift_atr", "max_historical_shift_atr")} if previous_fit is not None and regression_mode == "STABLE_WLS" else None,
+                                         {k: v for k, v in low_fit.items() if k in ("data_loss", "stability_loss", "anchor_indices", "anchor_weights", "slope_change", "slope_change_atr", "origin_shift_atr", "end_shift_atr", "mean_historical_shift_atr", "max_historical_shift_atr")} if previous_fit is not None and regression_mode == "STABLE_WLS" else None,
+                                         {"slope": baseline_high["slope"], "intercept": baseline_high["intercept"]},
+                                         {"slope": baseline_low["slope"], "intercept": baseline_low["intercept"]},
+                                         high_fit["data_loss"], low_fit["data_loss"])
+                active = replace(version, crossing_index=crossing_index(version))
+                if pending_snapshot is not None:
+                    active = replace(active, breakout_started_at_index=pending_started,
+                                     breakout_direction=pending_direction, breakout_atr=pending_atr,
+                                     breakout_max_distance=pending_max_distance,
+                                     breakout_consecutive_closes=pending_count,
+                                     breakout_snapshot={key: getattr(pending_snapshot, key) for key in
+                                                        ("k_high", "b_high", "k_low", "b_low",
+                                                         "upper_zone_half_width", "lower_zone_half_width")})
+                versions.append(active)
+                last_valid = active
+                if pending_snapshot is not None and state == "CONFIRMED":
+                    # The new confirmed fit may absorb the breakout; otherwise retain
+                    # pending status and keep looking for a replacement structure.
+                    bounds = geometry(active, i)
+                    price = float(ordered.close.iloc[i])
+                    if bounds["lower_outer"] <= price <= bounds["upper_outer"]:
+                        if breakout_row is not None:
+                            breakout_row["reason"] = "ADAPTATION_ABSORBED_BREAKOUT"
+                        pending_snapshot = None
+                        pending_started = None
+                        pending_direction = None
+                        pending_count = 0
+                        breakout_sustained = False
+                        active = replace(active, breakout_started_at_index=None, breakout_direction=None,
+                                         breakout_atr=None, breakout_max_distance=0.0,
+                                         breakout_consecutive_closes=0, breakout_snapshot=None)
+                        versions[-1] = active
+                if pending_snapshot is None:
+                    runtime_state = state
+        shown = active
         if shown is None:
             rows.append({"timestamp": timestamp, "index": i, "version_id": np.nan, "channel_id": np.nan, "direction": "", "state": "SEARCHING", "structure_start_index": np.nan,
                          "valid": False, "upper": np.nan, "lower": np.nan, "k_high": np.nan, "b_high": np.nan,
@@ -599,13 +702,16 @@ def summarize_channels(versions: list[ChannelVersion], candle_count: int, histor
         lifecycle = history[history.channel_id == channel_id] if history is not None else pd.DataFrame()
         forming = int(lifecycle[lifecycle.state == "FORMING"].iloc[0]["index"]) if not lifecycle.empty and (lifecycle.state == "FORMING").any() else first.formed_index
         confirmed = int(lifecycle[lifecycle.state == "CONFIRMED"].iloc[0]["index"]) if not lifecycle.empty and (lifecycle.state == "CONFIRMED").any() else next((v.formed_index for v in group if v.state == "CONFIRMED"), None)
+        first_confirmed = next((v for v in group if v.state == "CONFIRMED"), None)
+        anchor = first_confirmed or first
         lifecycle_state = "COMPLETED" if last.completed_at_index is not None else str(lifecycle.iloc[-1].state) if not lifecycle.empty else last.state
         def time_at(index):
             if history is None or index is None or index < 0 or index >= len(history):
                 return None
             return str(history.timestamp.iloc[index])
         rows.append({"channel_id": channel_id, "direction": first.direction, "state": lifecycle_state,
-                     "structure_start_index": first.structure_start_index, "forming_at_index": forming,
+                     "structure_start_index": anchor.structure_start_index, "forming_at_index": forming,
+                     "had_forming": any(v.state == "FORMING" for v in group),
                      "confirmed_at_index": confirmed, "invalidated_at_index": last.active_until_index if last.active_until_index < candle_count else None,
                      "breakout_started_at_index": last.breakout_started_at_index,
                      "breakout_started_at_time": time_at(last.breakout_started_at_index),
@@ -620,7 +726,7 @@ def summarize_channels(versions: list[ChannelVersion], candle_count: int, histor
                      "regression_zones": {"upper_zone_half_width": last.upper_zone_half_width, "lower_zone_half_width": last.lower_zone_half_width},
                      "duration_bars": last.active_until_index - first.formed_index,
                      "forming_delay_bars": forming - first.structure_start_index,
-                     "confirmation_delay_bars": confirmed - first.structure_start_index if confirmed is not None else None,
+                     "confirmation_delay_bars": confirmed - anchor.structure_start_index if confirmed is not None else None,
                      "high_pivots": last.high_pivots, "low_pivots": last.low_pivots,
                      "version_ids": [v.version_id for v in group],
                      "versions": [v.as_record() for v in group]})
