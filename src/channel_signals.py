@@ -1,11 +1,13 @@
 """Causal rejection signals from confirmed regression zones; no order execution."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 import numpy as np
 import pandas as pd
 
 from .regression_zones import geometry
+from .trend_health import HEALTH_DEFAULTS, HEALTH_INTS, HEALTH_RATIOS, HEALTH_STATES, HEALTH_WEIGHTS, SCORE_FIELDS, assess_trend_health
 
 
 SIGNAL_MODES = ("REJECTION_INNER", "REJECTION_MID", "REJECTION_CANDLE")
@@ -15,7 +17,12 @@ CANDLE_FILTERS = {
     "min_candle_range_atr": .3,
 }
 
+REARM_MODES = ("ATR", "CHANNEL_WIDTH", "HYBRID")
+
 DEFAULTS = {
+    **HEALTH_DEFAULTS, "enable_adaptive_rearm": True, "rearm_mode": "HYBRID",
+    "rearm_channel_fraction": .30, "min_bars_between_signals": 6, "require_new_correction": True,
+    "show_rearm_points": True, "show_rearm_level": False, "show_trend_health": True,
     "signal_enabled": True, "signal_mode": "REJECTION_MID", "signal_allowed_states": ["CONFIRMED"],
     "max_rejection_bars": 3, "min_rejection_distance_atr": .1,
     "mid_touch_tolerance_atr": .1, **CANDLE_FILTERS,
@@ -34,7 +41,9 @@ def validate_signal_config(raw: dict | None) -> dict:
     for key in ("signal_enabled", "require_directional_candle", "allow_same_candle_rejection",
                 "cancel_on_zone_breakout", "freeze_signal_channel_version", "one_signal_per_touch",
                 "show_signals", "show_touches", "show_cancellations",
-                "enable_max_entry_distance", "show_signal_snapshots"):
+                "enable_max_entry_distance", "show_signal_snapshots", "enable_trend_health_filter",
+                "enable_adaptive_rearm", "require_new_correction", "show_rearm_points",
+                "show_rearm_level", "show_trend_health"):
         value = cfg[key]
         if isinstance(value, str):
             value = value.lower() in ("true", "1", "on") if value.lower() in ("true", "false", "1", "0", "on", "off") else None
@@ -45,12 +54,22 @@ def validate_signal_config(raw: dict | None) -> dict:
         cfg["signal_mode"] = "REJECTION_INNER"
     if cfg["signal_mode"] not in SIGNAL_MODES or cfg["signal_allowed_states"] != ["CONFIRMED"]:
         raise ValueError("Select a supported signal mode in CONFIRMED")
-    for key, minimum in (("max_rejection_bars", 0), ("signal_snapshot_display_bars", 1)):
+    if cfg["rearm_mode"] not in REARM_MODES:
+        raise ValueError("Invalid rearm mode")
+    states = cfg["allowed_health_states"]
+    if isinstance(states, str):
+        states = [state.strip() for state in states.split(",") if state.strip()]
+    if not isinstance(states, (list, tuple)) or not states or any(state not in HEALTH_STATES for state in states):
+        raise ValueError("Select one or more valid Trend Health states")
+    cfg["allowed_health_states"] = list(dict.fromkeys(states))
+    for key, minimum in (("max_rejection_bars", 0), ("signal_snapshot_display_bars", 1),
+                         ("min_bars_between_signals", 0), *((key, 1) for key in HEALTH_INTS)):
         cfg[key] = int(cfg[key])
         if cfg[key] < minimum:
             raise ValueError(f"signals.{key} must be >= {minimum}")
     for key in ("min_rejection_distance_atr", "rearm_distance_atr",
-                "mid_touch_tolerance_atr", "max_entry_distance_atr", *CANDLE_FILTERS):
+                "mid_touch_tolerance_atr", "max_entry_distance_atr", *CANDLE_FILTERS,
+                "rearm_channel_fraction", "health_max_slope_ratio", *HEALTH_RATIOS, *HEALTH_WEIGHTS):
         value = cfg[key]
         if key in CANDLE_FILTERS and (value is None or value == ""):
             cfg[key] = None
@@ -58,10 +77,13 @@ def validate_signal_config(raw: dict | None) -> dict:
         value = float(value)
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"signals.{key} must be finite and nonnegative")
-        if key.endswith("close_position") or key == "min_shadow_to_range":
+        if key.endswith("close_position") or key in ("min_shadow_to_range", "rearm_channel_fraction", *HEALTH_RATIOS):
             if value > 1:
                 raise ValueError(f"signals.{key} must be between 0 and 1")
         cfg[key] = value
+    if (cfg["health_max_slope_ratio"] < 1 or cfg["health_weakening_threshold"] > cfg["health_healthy_threshold"]
+            or not any(cfg[key] > 0 for key in HEALTH_WEIGHTS)):
+        raise ValueError("Invalid Trend Health thresholds or weights")
     cfg["evaluation_horizons"] = list(dict.fromkeys(int(x) for x in cfg["evaluation_horizons"]))
     if not cfg["evaluation_horizons"] or any(x < 1 for x in cfg["evaluation_horizons"]):
         raise ValueError("Invalid signal evaluation horizons")
@@ -119,8 +141,32 @@ def _coefficients(version):
     )}
 
 
+@dataclass(frozen=True)
+class Rearm:
+    version: object
+    signal_index: int | None = None
+    signal_price: float | None = None
+    required_distance: float | None = None
+
+
+def rearm_distance(width, atr, cfg):
+    if width <= 0 or not math.isfinite(atr) or atr <= 0:
+        return None
+    atr_distance = atr * cfg["rearm_distance_atr"]
+    if not cfg["enable_adaptive_rearm"] or cfg["rearm_mode"] == "ATR":
+        return atr_distance
+    width_distance = width * cfg["rearm_channel_fraction"]
+    return width_distance if cfg["rearm_mode"] == "CHANNEL_WIDTH" else max(atr_distance, width_distance)
+
+
+def _health_context(row):
+    return {key: row.get(key) for key in ("health_score", "health_state", *SCORE_FIELDS,
+                                          "structure_strength", "consecutive_structure_violations")}
+
+
 def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
-                   config: dict, atr_period: int, calculation_end: int | None = None):
+                   config: dict, atr_period: int, calculation_end: int | None = None, *,
+                   health: dict | None = None):
     cfg = validate_signal_config(config)
     signals, events = [], []
     if not cfg["signal_enabled"]:
@@ -130,7 +176,11 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
     frame = candles.sort_values("timestamp").head(end).reset_index(drop=True)
     atr = _atr(frame, atr_period)
     by_id = {v.version_id: v for v in versions}
+    if health is None:
+        health, _ = assess_trend_health(frame, history, versions, None, atr, cfg)
     pending = rearm = None
+    last_signal = None
+    correction_sign = None
 
     for i in range(1, len(frame)):
         previous, current = history.iloc[i - 1], history.iloc[i]
@@ -148,15 +198,47 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
         bar = frame.iloc[i]
         atr_now = float(atr[i])
 
+        context = _health_context(health.get(i, {}))
+        health_pass = not cfg["enable_trend_health_filter"] or context["health_state"] in cfg["allowed_health_states"]
+        if last_signal is not None and (current.channel_id != last_signal["channel_id"] or current.state == "COMPLETED"):
+            last_signal = None
+            correction_sign = None
         if rearm is not None:
-            if not confirmed or rearm.channel_id != pre.channel_id:
+            snapshot = rearm.version
+            adaptive = cfg["enable_adaptive_rearm"] and rearm.signal_index is not None
+            if current.channel_id != snapshot.channel_id or current.state == "COMPLETED" or (not adaptive and not confirmed):
+                if adaptive:
+                    events.append({"event": "REARM_RESET", "index": i, "time": str(bar.timestamp),
+                                   "channel_id": snapshot.channel_id, "version_id": snapshot.version_id,
+                                   "reason": "CHANNEL_ENDED_OR_CHANGED"})
                 rearm = None
             else:
-                side = "LONG" if pre.direction == "UP" else "SHORT"
-                sign = 1 if side == "LONG" else -1
-                inner, _, _ = _zone(geometry(rearm, i), side)
-                if atr_now > 0 and sign * (bar.close - inner) >= cfg["rearm_distance_atr"] * atr_now:
+                sign = 1 if snapshot.direction == "UP" else -1
+                side = "LONG" if sign == 1 else "SHORT"
+                projected = geometry(snapshot, i)
+                inner, _, _ = _zone(projected, side)
+                width = projected["upper_inner"] - projected["lower_inner"]
+                distance = rearm.required_distance if adaptive else rearm_distance(
+                    width, atr_now, {**cfg, "enable_adaptive_rearm": False})
+                ready = False
+                level = movement = None
+                if distance is not None and (not adaptive or _valid_bounds(projected)):
+                    level = inner + sign * distance
+                    ready = confirmed and sign * (bar.close - level) >= 0
+                    if adaptive:
+                        movement = sign * (bar.close - rearm.signal_price)
+                        level = sign * max(sign * level, sign * rearm.signal_price + distance)
+                        ready &= (movement >= distance and movement > 0
+                                  and i - rearm.signal_index >= cfg["min_bars_between_signals"])
+                if adaptive or ready:
+                    events.append({"event": "REARM_READY" if ready else "REARM_WAIT", "index": i,
+                                   "time": str(bar.timestamp), "side": side, "channel_id": snapshot.channel_id,
+                                   "version_id": snapshot.version_id, "price": float(bar.close),
+                                   "rearm_level": level, "required_distance": distance, "price_movement": movement,
+                                   "signal_index": rearm.signal_index, "projected_channel_width": width})
+                if ready:
                     rearm = None
+                    correction_sign = sign if adaptive and cfg["require_new_correction"] else None
                 continue
 
         if pending is None:
@@ -173,7 +255,9 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
             if mode == "REJECTION_MID":
                 extreme = bar.low if sign == 1 else bar.high
                 touched &= sign * (extreme - mid) <= cfg["mid_touch_tolerance_atr"] * atr_now
-            if not from_inside or not touched or sign * (bar.open - outer) < 0:
+            extreme = bar.low if sign == 1 else bar.high
+            new_move = correction_sign is None or sign * (extreme - previous_close) < 0
+            if not from_inside or not touched or not new_move or sign * (bar.open - outer) < 0:
                 continue
             touch = {
                 "event": "TOUCH", "index": i, "time": str(bar.timestamp),
@@ -183,6 +267,7 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
             }
             events.append(touch)
             pending = (pre, touch, bounds)
+            correction_sign = None
 
         touch_version, touch, touch_bounds = pending
         side = touch["side"]
@@ -200,6 +285,8 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
             inner, mid, outer = zone
             if cfg["cancel_on_zone_breakout"] and sign * (bar.close - outer) < 0:
                 reason = "ZONE_BREAKOUT"
+            elif not health_pass:
+                reason = "TREND_HEALTH_FAILED"
             elif elapsed > cfg["max_rejection_bars"]:
                 reason = "TIMEOUT"
             elif (elapsed or cfg["allow_same_candle_rejection"]) and atr_now > 0 and _rejection(
@@ -210,7 +297,13 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
                 else:
                     touch_inner, touch_mid, touch_outer = _zone(touch_bounds, side)
                     target = evaluated["upper_inner" if sign == 1 else "lower_inner"]
+                    width = evaluated["upper_inner"] - evaluated["lower_inner"]
+                    required = rearm_distance(width, atr_now, cfg)
                     signal = {
+                        **context, "filter_decision": "ACCEPTED", "rearm_mode": cfg["rearm_mode"] if cfg["enable_adaptive_rearm"] else "ATR",
+                        "rearm_channel_width": width, "rearm_required_distance": required,
+                        "bars_since_previous_signal": i - last_signal["signal_index"] if last_signal else None,
+                        "price_distance_from_previous_signal": abs(float(bar.close) - last_signal["signal_price"]) if last_signal else None,
                         "signal_id": len(signals) + 1, "channel_id": version.channel_id,
                         "channel_version_id": version.version_id, "touch_version_id": touch_version.version_id,
                         "channel_direction": version.direction, "signal_type": side, "signal_mode": mode,
@@ -225,18 +318,29 @@ def detect_signals(candles: pd.DataFrame, history: pd.DataFrame, versions: list,
                         "r2_high": version.r2_high, "r2_low": version.r2_low, **_coefficients(version),
                     }
                     signals.append(signal)
+                    last_signal = signal
                     events.append({"event": "SIGNAL_GENERATED", "index": i, "time": str(bar.timestamp),
                                    "channel_id": version.channel_id, "signal_id": signal["signal_id"],
                                    "side": side, "signal_mode": mode})
                     pending = None
-                    if cfg["one_signal_per_touch"]:
-                        rearm = version
+                    if cfg["one_signal_per_touch"] or cfg["enable_adaptive_rearm"]:
+                        rearm = Rearm(version, i, float(bar.close), required)
+                        if cfg["enable_adaptive_rearm"]:
+                            initial_level = None if required is None else sign * max(
+                                sign * inner + required, sign * float(bar.close) + required)
+                            events.append({"event": "REARM_STARTED", "index": i, "time": str(bar.timestamp),
+                                           "side": side, "channel_id": version.channel_id, "version_id": version.version_id,
+                                           "signal_index": i, "price": float(bar.close), "required_distance": required,
+                                           "rearm_level": initial_level,
+                                           "atr_at_signal": atr_now, "projected_channel_width": width, **_coefficients(version)})
         if reason is not None:
             events.append({"event": "CANCELLED", "index": i, "time": str(bar.timestamp),
                            "channel_id": touch_version.channel_id, "version_id": touch_version.version_id,
-                           "side": side, "signal_mode": mode, "reason": reason})
+                           "side": side, "signal_mode": mode, "reason": reason, "touch_index": touch["index"],
+                           "price": float(bar.close), **context})
             pending = None
-            rearm = touch_version
+            if reason != "TREND_HEALTH_FAILED":
+                rearm = Rearm(touch_version)
     return signals, events
 
 
@@ -311,3 +415,71 @@ def signal_statistics(signals: list[dict], events: list[dict], evaluation: pd.Da
                      "mean_bars_to_mid": stat("bars_to_mid", "mean"),
                      "mean_bars_to_opposite": stat("bars_to_opposite_zone", "mean")})
     return rows
+
+
+FILTER_VARIANTS = {
+    "BASELINE": (False, False),
+    "TREND_HEALTH": (True, False),
+    "ADAPTIVE_REARM": (False, True),
+    "BOTH": (True, True),
+}
+
+
+def compare_signal_filters(frame, history, versions, cfg, atr_period, end, health):
+    """Compare by channel, side and confirmation candle; evaluate excluded baseline entries."""
+    runs = {}
+    for name, (enabled_health, enabled_rearm) in FILTER_VARIANTS.items():
+        overrides = {"enable_trend_health_filter": enabled_health, "enable_adaptive_rearm": enabled_rearm}
+        runs[name] = detect_signals(frame, history, versions, {**cfg, **overrides},
+                                    atr_period, end, health=health)
+    def key(signal):
+        return signal["channel_id"], signal["signal_type"], signal["signal_index"]
+
+    baseline = runs["BASELINE"][0]
+    keys_by_run = {name: {key(signal) for signal in signals} for name, (signals, _) in runs.items()}
+    baseline_keys = keys_by_run["BASELINE"]
+    baseline_eval = evaluate_signals(frame, baseline, cfg["evaluation_horizons"])
+    comparisons, filtered = [], []
+    for name, (signals, events) in runs.items():
+        found = keys_by_run[name]
+        removed = [signal for signal in baseline if key(signal) not in found]
+        cancelled = {
+            (event["channel_id"], event["side"], event["touch_index"]): event["index"]
+            for event in events if event.get("reason") == "TREND_HEALTH_FAILED"
+        }
+        reasons = {}
+        for signal in removed:
+            i = signal["signal_index"]
+            touch = signal["channel_id"], signal["signal_type"], signal["touch_index"]
+            health_failed = (touch in cancelled and cancelled[touch] <= i)
+            non_health_run = "ADAPTIVE_REARM" if FILTER_VARIANTS[name][1] else "BASELINE"
+            health_failed |= FILTER_VARIANTS[name][0] and key(signal) in keys_by_run[non_health_run]
+            reason = "TREND_HEALTH_FAILED" if health_failed else "ADAPTIVE_REARM"
+            reasons[signal["signal_id"]] = reason
+        evaluations = evaluate_signals(frame, signals, cfg["evaluation_horizons"])
+        cohorts = (("ACCEPTED", signals, evaluations), ("FILTERED_BASELINE", removed, baseline_eval))
+        for cohort, selected, evaluation in cohorts:
+            for state in ("ALL", *HEALTH_STATES, "UNAVAILABLE"):
+                subset = [s for s in selected if state == "ALL" or (s["health_state"] or "UNAVAILABLE") == state]
+                intervals = [s["bars_since_previous_signal"] for s in subset if s["bars_since_previous_signal"] is not None]
+                price_gaps = [s["price_distance_from_previous_signal"] for s in subset if s["price_distance_from_previous_signal"] is not None]
+                for horizon in cfg["evaluation_horizons"]:
+                    row = signal_statistics(subset, [], evaluation, horizon)[0]
+                    reasons_count = None
+                    if cohort == "FILTERED_BASELINE":
+                        reasons_count = {reason: sum(reasons[s["signal_id"]] == reason for s in subset)
+                                         for reason in ("TREND_HEALTH_FAILED", "ADAPTIVE_REARM")}
+                    comparisons.append({
+                        "configuration": name, "cohort": cohort, "health_state": state,
+                        **{k: v for k, v in row.items() if k not in ("side", "touches", "cancelled", "touch_to_signal_pct")},
+                        "mean_bars_between_signals": float(np.mean(intervals)) if intervals else None,
+                        "mean_price_distance_between_signals": float(np.mean(price_gaps)) if price_gaps else None,
+                        "filtered_count": len(subset) if cohort == "FILTERED_BASELINE" else None,
+                        "additional_vs_baseline": sum(key(s) not in baseline_keys for s in subset) if cohort == "ACCEPTED" else None,
+                        "health_failed": reasons_count["TREND_HEALTH_FAILED"] if reasons_count is not None else None,
+                        "adaptive_rearm_excluded": reasons_count["ADAPTIVE_REARM"] if reasons_count is not None else None,
+                    })
+        for signal in removed:
+            for eval_row in baseline_eval[baseline_eval.signal_id == signal["signal_id"]].to_dict("records"):
+                filtered.append({**signal, **eval_row, "configuration": name, "filter_reason": reasons[signal["signal_id"]]})
+    return comparisons, filtered

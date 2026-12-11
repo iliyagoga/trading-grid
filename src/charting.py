@@ -20,7 +20,9 @@ from .zigzag import calculate_zigzag
 from .trend_channel import build_channel_state, classify_pivots, summarize_channels
 from .channel_evaluation import evaluate_forecast, DEFAULT_HORIZONS
 from .regression_zones import ZONE_MODES, RESIDUAL_METRICS, TOUCH_MODES
-from .channel_signals import SIGNAL_MODES, validate_signal_config, detect_signals, evaluate_signals, signal_statistics
+from .channel_signals import (SIGNAL_MODES, _atr as signal_atr, compare_signal_filters,
+                              validate_signal_config, detect_signals, evaluate_signals, signal_statistics)
+from .trend_health import SCORE_FIELDS, assess_trend_health
 
 TIMEFRAMES = ("1m", "5m", "15m", "1H", "4H", "1D")
 
@@ -225,13 +227,16 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     channels_path = out / "channels.json"
     channels_path.write_text(json.dumps(channels, indent=2, ensure_ascii=False), encoding="utf-8")
     signal_cfg = cfg["signals"]
+    health_frame = frame.iloc[:build_candles]
+    health, bounces = assess_trend_health(health_frame, history, versions, classified,
+                                           signal_atr(health_frame, zz["atr_period"]), signal_cfg)
     modes = SIGNAL_MODES if signal_cfg["signal_enabled"] else (signal_cfg["signal_mode"],)
     horizons = signal_cfg["evaluation_horizons"]
     signal_horizon = 24 if 24 in horizons else horizons[0]
     comparison = []
     for mode in modes:
         detected, events = detect_signals(frame, history, versions, {**signal_cfg, "signal_mode": mode},
-                                          zz["atr_period"], build_candles)
+                                          zz["atr_period"], build_candles, health=health)
         evaluated = evaluate_signals(frame, detected, horizons)
         for horizon in horizons:
             rows = signal_statistics(detected, events, evaluated, horizon)
@@ -240,6 +245,27 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                 signals, signal_events, signal_eval, signal_stats = detected, events, evaluated, rows
     pd.DataFrame(comparison).to_csv(out / "signal_comparison.csv", index=False)
     (out / "signal_comparison.json").write_text(json.dumps(comparison, indent=2, allow_nan=False), encoding="utf-8")
+    filter_report, filtered_signals = compare_signal_filters(
+        frame, history, versions, signal_cfg, zz["atr_period"], build_candles, health)
+    rearm_events = [e for e in signal_events if e["event"].startswith("REARM_")]
+    health_fields = (
+        "index time channel_id version_id direction health_score health_state structure_strength "
+        "structure_pivot_count consecutive_structure_violations inside_ratio adverse_breakout_ratio "
+        "working_zone_touches working_zone_breakouts max_outside_atr r2_high r2_low slope_ratio "
+        "channel_width projected_width_change_ratio width_update_ratio slope_update_atr zones_cross_in_horizon "
+        "successful_bounces failed_bounces"
+    ).split() + list(SCORE_FIELDS)
+    pd.DataFrame(health.values(), columns=health_fields).to_csv(out / "trend_health.csv", index=False)
+    bounce_fields = ("channel_id version_id touch_index resolved_index result mfe mae depth_fraction "
+                     "bars_since_previous_touch").split()
+    pd.DataFrame(bounces, columns=bounce_fields).to_csv(out / "health_bounces.csv", index=False)
+    rearm_fields = (
+        "event index time side channel_id version_id signal_index price required_distance atr_at_signal "
+        "projected_channel_width rearm_level price_movement reason k_high b_high k_low b_low "
+        "upper_zone_half_width lower_zone_half_width"
+    ).split()
+    pd.DataFrame(rearm_events, columns=rearm_fields).to_csv(out / "rearm_events.csv", index=False)
+    pd.DataFrame(filter_report).to_csv(out / "filter_comparison.csv", index=False)
     signal_path, signal_eval_path = out / "signals.csv", out / "signal_evaluation.csv"
     touch_path, signal_json_path = out / "touch_events.csv", out / "signals.json"
     signal_columns = ("signal_id channel_id channel_version_id touch_version_id channel_direction signal_type signal_mode "
@@ -247,19 +273,34 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                       "atr_at_touch atr_at_signal zone_inner zone_mid zone_outer zone_width channel_width "
                       "rejection_distance_atr entry_distance_atr distance_to_opposite_zone r2_high r2_low k_high b_high k_low b_low "
                       "upper_zone_half_width lower_zone_half_width").split()
+    context_fields = ["health_score", "health_state", *SCORE_FIELDS, "structure_strength",
+                      "consecutive_structure_violations"]
+    signal_columns += context_fields + [
+        "filter_decision", "rearm_mode", "rearm_channel_width", "rearm_required_distance",
+        "bars_since_previous_signal", "price_distance_from_previous_signal",
+    ]
+    filtered_columns = list(dict.fromkeys([*signal_columns, *signal_eval.columns, "configuration", "filter_reason"]))
+    pd.DataFrame(filtered_signals, columns=filtered_columns).to_csv(out / "filtered_signals.csv", index=False)
     pd.DataFrame(signals, columns=signal_columns).to_csv(signal_path, index=False)
     signal_eval.to_csv(signal_eval_path, index=False)
     event_columns = list(dict.fromkeys(("event index time channel_id version_id side signal_mode price reason signal_id "
                                        "atr_at_touch k_high b_high k_low b_low upper_zone_half_width "
                                        "lower_zone_half_width").split()))
-    pd.DataFrame(signal_events, columns=event_columns).to_csv(touch_path, index=False)
+    pd.DataFrame([e for e in signal_events if not e["event"].startswith("REARM_")],
+                 columns=[*event_columns, "touch_index", *context_fields]).to_csv(touch_path, index=False)
     signal_json_path.write_text(json.dumps(signals, indent=2, ensure_ascii=False), encoding="utf-8")
     frozen = next((v for v in reversed(versions) if v.formed_index < build_candles and v.active_until_index >= build_candles and v.completed_at_index is None), None)
     evaluation = evaluate_forecast(frame, frozen, build_candles, ch["evaluation_horizons"], zz["atr_period"],
                                    ch["touch_atr_tolerance"], ch["breakout_atr_tolerance"], touch_mode=ch["touch_mode"])
     evaluation_path = out / "forecast_evaluation.csv"
     evaluation.to_csv(evaluation_path, index=False)
-    fig, ax = plt.subplots(figsize=(16, 7))
+    health_ax = None
+    if signal_cfg["show_trend_health"]:
+        fig, (ax, health_ax) = plt.subplots(2, 1, figsize=(18, 8.6), sharex=True,
+                                           gridspec_kw={"height_ratios": [5, 1]})
+    else:
+        fig, ax = plt.subplots(figsize=(16, 7))
+    hover_events = []
     for i, bar in frame.iterrows():
         color = "#168a70" if bar.close >= bar.open else "#cf5959"
         ax.vlines(i, bar.low, bar.high, color=color, linewidth=0.7)
@@ -300,6 +341,32 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
             if selected:
                 ax.scatter([s["signal_index"] for s in selected], [s["signal_price"] for s in selected],
                            color=color, marker=marker, s=90, zorder=9, label=f"{side} rejection")
+    if signal_cfg["show_signals"]:
+        for signal in signals:
+            hover_events.append((signal["signal_index"], signal["signal_price"], signal, "ACCEPTED"))
+    if signal_cfg["show_cancellations"]:
+        for evt in cancelled:
+            previous_signal = next((signal for signal in reversed(signals)
+                                    if signal["channel_id"] == evt["channel_id"]
+                                    and signal["signal_index"] < evt["index"]), None)
+            hover_events.append((evt["index"], evt["price"], {
+                **evt, "bars_since_previous_signal": evt["index"] - previous_signal["signal_index"] if previous_signal else None,
+                "price_distance_from_previous_signal": abs(evt["price"] - previous_signal["signal_price"]) if previous_signal else None,
+            }, evt["reason"]))
+    ready_events = [e for e in rearm_events if e["event"] == "REARM_READY"]
+    if signal_cfg["show_rearm_points"] and ready_events:
+        ax.scatter([e["index"] for e in ready_events], [e["price"] for e in ready_events],
+                   color="#0e7490", marker="D", s=32, zorder=9, label="Rearm ready")
+    if signal_cfg["show_rearm_level"]:
+        levels = {}
+        for event in rearm_events:
+            if event.get("rearm_level") is not None:
+                levels.setdefault(event["signal_index"], []).append(event)
+        for number, group in enumerate(levels.values()):
+            values = np.array([e["rearm_level"] for e in group])
+            snapshot_prices.append(values)
+            ax.plot([e["index"] for e in group], values, color="#0e7490", linestyle="--",
+                    linewidth=1.1, marker=".", alpha=.75, label="Rearm level" if number == 0 else None)
     if not pivots.empty:
         ax.plot(pivots["index"], pivots.price, color="#d79c18", linewidth=1.5, label="Confirmed ZigZag")
         for kind, color, marker in (("HIGH", "#aa3030", "v"), ("LOW", "#0b7259", "^")):
@@ -448,10 +515,44 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     ax.set_xlim(-x_padding, len(frame) - 1 + x_padding)
     ax.set(title=f"{data['instrument']} · {data['timeframe']} · {zz['deviation_mode']} deviation {zz['deviation']:g} · {ch['view_mode']} · {ch['regression_mode']}", xlabel="UTC", ylabel="Price (USDT)")
     ax.grid(alpha=0.2)
-    ax.legend(loc="upper right")
+    if health_ax is None:
+        ax.legend(loc="upper right")
+    else:
+        ax.legend(loc="upper left", bbox_to_anchor=(1.005, 1), fontsize=9)
+    if health_ax is not None:
+        weakening = signal_cfg["health_weakening_threshold"]
+        healthy = signal_cfg["health_healthy_threshold"]
+        for bottom, top, color in ((0, weakening, "#ef4444"), (weakening, healthy, "#f59e0b"),
+                                   (healthy, 1, "#22c55e")):
+            health_ax.axhspan(bottom, top, color=color, alpha=.12)
+        scores = [health.get(i, {}).get("health_score") for i in range(build_candles)]
+        health_ax.plot(range(build_candles), [np.nan if score is None else score for score in scores],
+                       color="#1e3a8a", linewidth=1.15)
+        for state, color in (("HEALTHY", "#15803d"), ("WEAKENING", "#a16207"), ("CRITICAL", "#b91c1c")):
+            points = [(i, row["health_score"]) for i, row in health.items() if row["health_state"] == state]
+            if points:
+                x, y = zip(*points)
+                health_ax.scatter(x, y, color=color, s=5, zorder=3)
+        latest = health.get(build_candles - 1, {})
+        state = latest.get("health_state") or "UNAVAILABLE"
+        health_ax.set(ylim=(0, 1), ylabel="Health Score", xlabel="UTC")
+        health_ax.text(.01, .95, f"Trend Health · {state}", transform=health_ax.transAxes, va="top",
+                       bbox={"facecolor": "white", "edgecolor": "none", "alpha": .8})
+        health_ax.tick_params(axis="x", labelrotation=30)
+        ax.set_xlabel("")
+        ax.tick_params(axis="x", labelbottom=False)
     fig.tight_layout()
     chart_path = out / "chart.png"
     fig.savefig(chart_path, dpi=150)
+    markers = []
+    for index, price, details, reason in hover_events:
+        x, y = fig.transFigure.inverted().transform(ax.transData.transform((index, price)))
+        info = {key: details.get(key) for key in context_fields}
+        markers.append({"x": float(x * 100), "y": float((1 - y) * 100), "index": int(index), "reason": reason,
+                        "side": details.get("signal_type", details.get("side")), "channel_id": details["channel_id"],
+                        "version_id": details.get("channel_version_id", details.get("version_id")),
+                        "signal_mode": details["signal_mode"], "bars_since_previous_signal": details.get("bars_since_previous_signal"),
+                        "price_distance": details.get("price_distance_from_previous_signal"), **info})
     plt.close(fig)
     summary = {"instrument": data["instrument"], "timeframe": data["timeframe"], "start_date": data["start_date"], "end_date": data["end_date"],
                "deviation_mode": zz["deviation_mode"], "deviation": zz["deviation"], "atr_period": zz["atr_period"], "min_bars_between_pivots": zz["min_bars_between_pivots"], "depth": zz["depth"],
@@ -478,6 +579,8 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                "signals_csv": str(signal_path), "signal_evaluation_csv": str(signal_eval_path),
                "touch_events_csv": str(touch_path), "signals_json": str(signal_json_path),
                "signal_statistics": signal_stats, "signal_comparison": comparison,
+               "signal_markers": markers,
+               "filter_comparison": [row for row in filter_report if row["health_state"] == "ALL"],
                "chart_png": str(chart_path)}
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (out / "config_used.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")

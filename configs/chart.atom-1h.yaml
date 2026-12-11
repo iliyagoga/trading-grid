@@ -85,3 +85,31 @@ signals:
   show_signals: true
   show_touches: true
   show_cancellations: true
+  enable_trend_health_filter: true
+  allowed_health_states: [HEALTHY]
+  health_structure_lookback: 6
+  health_min_structure_strength: 0.67
+  health_price_lookback: 48
+  health_min_inside_ratio: 0.7
+  health_max_adverse_breakout_ratio: 0.1
+  health_min_r2_high: 0.7
+  health_min_r2_low: 0.7
+  health_max_slope_ratio: 2.0
+  health_geometry_horizon: 24
+  health_touch_lookback: 3
+  health_successful_bounce_fraction: 0.25
+  health_bounce_evaluation_bars: 48
+  structure_weight: 0.35
+  price_behavior_weight: 0.30
+  geometry_weight: 0.15
+  bounce_weight: 0.20
+  health_healthy_threshold: 0.75
+  health_weakening_threshold: 0.50
+  enable_adaptive_rearm: true
+  rearm_mode: HYBRID
+  rearm_channel_fraction: 0.30
+  min_bars_between_signals: 6
+  require_new_correction: true
+  show_rearm_points: true
+  show_rearm_level: false
+  show_trend_health: true

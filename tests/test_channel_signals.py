@@ -25,7 +25,8 @@ def fixture(direction="UP", bars=None, states=None, version_change=None):
 
 
 def config(**overrides):
-    return validate_signal_config({"signal_mode": "REJECTION_INNER", "min_rejection_distance_atr": 0., **overrides})
+    return validate_signal_config({"signal_mode": "REJECTION_INNER", "min_rejection_distance_atr": 0., "enable_trend_health_filter": False,
+                                   "enable_adaptive_rearm": False, **overrides})
 
 
 def test_long_same_candle_and_no_countertrend_short():
@@ -184,3 +185,92 @@ def test_new_version_only_available_on_following_bar(mode):
     signals, events = detect_signals(frame, history, versions, cfg, 2)
     assert events[0]["version_id"] == 1
     assert signals[0]["channel_version_id"] == 1
+
+
+@pytest.mark.parametrize("direction, labels", [("UP", ["HH", "HL"]), ("DOWN", ["LH", "LL"])])
+def test_health_strong_structure_and_missing_bounce_data(direction, labels):
+    from src.channel_signals import _atr
+    from src.trend_health import assess_trend_health
+
+    frame, history, versions = fixture(direction)
+    versions[0].k_low = versions[0].k_high = .01 if direction == "UP" else -.01
+    pivots = pd.DataFrame({"index": [0, 1], "confirmed_index": [1, 2], "classification": labels})
+    cfg = config()
+    health, bounces = assess_trend_health(frame, history, versions, pivots, _atr(frame, 2), cfg)
+    assert health[2]["health_state"] == "HEALTHY"
+    assert health[2]["structure_strength"] == 1
+    assert health[2]["bounce_score"] is None
+    assert not bounces
+
+
+def test_health_deteriorates_only_after_adverse_pivots_confirm():
+    from src.channel_signals import _atr
+    from src.trend_health import assess_trend_health
+
+    frame, history, versions = fixture()
+    pivots = pd.DataFrame({"index": [0, 1, 2, 3], "confirmed_index": [1, 2, 4, 6],
+                           "classification": ["HH", "HL", "LH", "LL"]})
+    cfg = config(structure_weight=1, price_behavior_weight=0, geometry_weight=0, bounce_weight=0,
+                 health_structure_lookback=3)
+    health, _ = assess_trend_health(frame, history, versions, pivots, _atr(frame, 2), cfg)
+    assert [health[i]["health_state"] for i in (3, 5, 6)] == ["HEALTHY", "WEAKENING", "CRITICAL"]
+    for end in (2, 4, 5, 7):
+        short, _ = assess_trend_health(frame.iloc[:end], history.iloc[:end], versions, pivots,
+                                       _atr(frame.iloc[:end], 2), cfg)
+        assert short == {i: row for i, row in health.items() if i < end}
+
+
+def test_health_resolves_failed_and_successful_reactions_without_future_data():
+    from src.channel_signals import _atr
+    from src.trend_health import assess_trend_health
+
+    bars = [(105, 106, 104, 105), (102, 103, 100, 101), (100, 101, 98, 98),
+            (102, 105, 101, 104), (102, 103, 100, 101), (100, 101, 98, 98),
+            (104, 106, 102, 104), (102, 104, 100, 101), (102, 105, 102, 104)]
+    frame, history, versions = fixture(bars=bars)
+    cfg = config(health_touch_lookback=2)
+    health, bounces = assess_trend_health(frame, history, versions, None, _atr(frame, 2), cfg)
+    assert health[1]["structure_score"] is None and health[4]["bounce_score"] is None
+    assert [(b["touch_index"], b["resolved_index"], b["result"]) for b in bounces] == [
+        (1, 2, "FAILED"), (4, 5, "FAILED"), (7, 8, "SUCCESS"),
+    ]
+    assert health[5]["bounce_score"] == 0 and health[8]["bounce_score"] == .5
+    assert bounces[-1]["depth_fraction"] > .25 and bounces[-1]["bars_since_previous_touch"] == 3
+
+
+@pytest.mark.parametrize("health_on", [False, True])
+@pytest.mark.parametrize("rearm_on", [False, True])
+def test_filter_switches_are_independent_and_health_cancels_pending(health_on, rearm_on):
+    bars = [(105, 106, 104, 105), (102, 103, 100, 100.5), (101, 105, 100, 104)]
+    frame, history, versions = fixture(bars=bars)
+    cfg = config(enable_trend_health_filter=health_on, enable_adaptive_rearm=rearm_on)
+    health = {1: {"health_state": "HEALTHY"}, 2: {"health_state": "WEAKENING"}}
+    signals, events = detect_signals(frame, history, versions, cfg, 2, health=health)
+    assert bool(signals) == (not health_on)
+    assert any(e.get("reason") == "TREND_HEALTH_FAILED" for e in events) == health_on
+
+
+def test_adaptive_rearm_needs_price_movement_and_a_later_correction():
+    bars = [(105, 106, 104, 105), (102, 105, 100, 104),
+            (104, 105, 99, 104), (104, 105, 98, 104),
+            (103, 109, 98, 108), (100, 105, 98, 104)]
+    frame, history, versions = fixture(bars=bars, version_change=2)
+    versions[1].b_low, versions[1].b_high = 98., 110.
+    cfg = config(enable_adaptive_rearm=True, min_bars_between_signals=2, rearm_mode="CHANNEL_WIDTH")
+    signals, events = detect_signals(frame, history, versions, cfg, 2)
+    assert [s["signal_index"] for s in signals] == [1, 5]
+    assert signals[0]["rearm_required_distance"] == pytest.approx(2.4)
+    assert [e["index"] for e in events if e["event"] == "REARM_READY"] == [4]
+    assert all(e["version_id"] == 1 for e in events if e["event"] == "REARM_WAIT")
+    for end in range(2, len(frame)):
+        short = detect_signals(frame.iloc[:end], history.iloc[:end], versions, cfg, 2)
+        assert short == ([s for s in signals if s["signal_index"] < end], [e for e in events if e["index"] < end])
+
+
+@pytest.mark.parametrize("mode, expected", [("ATR", 2), ("CHANNEL_WIDTH", 3), ("HYBRID", 3)])
+def test_rearm_distance_modes_and_invalid_width(mode, expected):
+    from src.channel_signals import rearm_distance
+
+    cfg = config(enable_adaptive_rearm=True, rearm_mode=mode)
+    assert rearm_distance(10, 2, cfg) == expected
+    assert rearm_distance(0, 2, cfg) is None
