@@ -1,0 +1,87 @@
+# ATOM 1H research preset. Tested on cached data through 2026-11-24 (exclusive).
+data:
+  instrument: ATOM-USDT-SWAP
+  timeframe: 1H
+  start_date: "2026-06-01"
+  end_date: "2026-11-24"
+  cache_dir: data
+  results_dir: results
+
+zigzag:
+  deviation_mode: ATR
+  deviation: 5.5
+  atr_period: 14
+  min_bars_between_pivots: 5
+  depth: 10
+
+channel:
+  build_period_candles: null
+  regression_mode: STABLE_WLS
+  weight_decay: 0.9
+  stability_lambda: 1.0
+  stability_anchor_count: 30
+  stability_anchor_weight_start: 2.0
+  stability_anchor_weight_end: 0.5
+  enable_geometry_constraints: true
+  max_origin_shift_atr: 0.5
+  max_historical_shift_atr: 1.0
+  max_slope_change_atr: null
+  geometry_horizon_bars: 24
+  min_channel_width_atr: 0.25
+  max_channel_slope_ratio: 1.5
+  breakout_confirmation_bars: 3
+  breakout_distance_atr: 1.0
+  freeze_channel_during_breakout: true
+  show_previous_version: false
+  show_unstabilized_wls: false
+  show_stability_anchors: false
+  show_stability_metrics: true
+  zone_mode: ATR
+  zone_atr_multiplier: 0.25
+  residual_metric: MEDIAN_ABS
+  residual_scale: 1.0
+  touch_mode: wick_touch
+  show_zone_mid: true
+  show_zone_inner: true
+  show_zone_outer: true
+  show_zone_fill: true
+  show_zone_width_labels: true
+  forming_min_high_pivots: 2
+  forming_min_low_pivots: 2
+  confirmed_min_high_pivots: 3
+  confirmed_min_low_pivots: 3
+  max_structure_violations: 1
+  equal_pivot_atr_tolerance: 0.2
+  touch_atr_tolerance: 0.25
+  breakout_atr_tolerance: 0.2
+  evaluation_horizons: [12, 24, 48, 72, 168]
+  evaluation_horizon: 24
+  max_lookback_bars: null
+  view_mode: ALL_CHANNELS
+
+signals:
+  signal_enabled: true
+  signal_mode: REJECTION_MID
+  signal_allowed_states: [CONFIRMED]
+  max_rejection_bars: 3
+  min_rejection_distance_atr: 0.1
+  mid_touch_tolerance_atr: 0.1
+  min_shadow_to_range: 0.3
+  min_shadow_to_body: 1.0
+  short_max_close_position: 0.4
+  long_min_close_position: 0.6
+  min_candle_range_atr: 0.3
+  enable_max_entry_distance: false
+  max_entry_distance_atr: 2.0
+  show_signal_snapshots: true
+  signal_snapshot_display_bars: 12
+  require_directional_candle: true
+  allow_same_candle_rejection: true
+  cancel_on_zone_breakout: true
+  freeze_signal_channel_version: true
+  one_signal_per_touch: true
+  rearm_distance_atr: 1.0
+  evaluation_horizons: [3, 6, 12, 24, 48, 72]
+  show_signals: true
+  show_touches: true
+  show_cancellations: true

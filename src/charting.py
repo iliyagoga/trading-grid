@@ -20,6 +20,7 @@ from .zigzag import calculate_zigzag
 from .trend_channel import build_channel_state, classify_pivots, summarize_channels
 from .channel_evaluation import evaluate_forecast, DEFAULT_HORIZONS
 from .regression_zones import ZONE_MODES, RESIDUAL_METRICS, TOUCH_MODES
+from .channel_signals import SIGNAL_MODES, validate_signal_config, detect_signals, evaluate_signals, signal_statistics
 
 TIMEFRAMES = ("1m", "5m", "15m", "1H", "4H", "1D")
 
@@ -33,6 +34,7 @@ def load_chart_config(path: str | Path) -> dict:
 def validate_chart_config(cfg: dict) -> dict:
     if not isinstance(cfg, dict) or not isinstance(cfg.get("data"), dict):
         raise ValueError("Chart YAML requires a data mapping")
+    cfg["signals"] = validate_signal_config(cfg.get("signals"))
     data = cfg["data"]
     for field in ("instrument", "timeframe", "start_date", "end_date"):
         if not data.get(field):
@@ -173,15 +175,14 @@ def download_chart_data(cfg: dict) -> tuple[pd.DataFrame, Path]:
     return frame, csv_path
 
 
-def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
-    data = cfg["data"]
-    if candles is None:
-        candles, csv_path = download_chart_data(cfg)
-    else:
-        csv_path = Path(data["cache_dir"]) / f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}.csv"
+def calculate_chart_history(cfg: dict, candles: pd.DataFrame):
     zz = cfg["zigzag"]
     ch = cfg["channel"]
+    if "confirm" in candles:
+        candles = candles.loc[pd.to_numeric(candles["confirm"], errors="coerce").eq(1)]
     frame = candles.sort_values("timestamp").reset_index(drop=True)
+    if frame.empty:
+        raise ValueError("No completed candles for chart calculation")
     build_candles = min(ch["build_period_candles"] or len(frame), len(frame))
     pivots = calculate_zigzag(frame.iloc[:build_candles], zz["deviation"], zz["min_bars_between_pivots"], zz["deviation_mode"], zz["atr_period"], zz["depth"])
     versions, history = build_channel_state(frame, pivots, ch["confirmed_min_high_pivots"], ch["confirmed_min_low_pivots"],
@@ -196,8 +197,19 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                                             ch["breakout_confirmation_bars"], ch["breakout_distance_atr"],
                                             ch["freeze_channel_during_breakout"], build_candles,
                                             ch["geometry_horizon_bars"], ch["min_channel_width_atr"], ch["max_channel_slope_ratio"])
-    classified = classify_pivots(candles, pivots, zz["atr_period"], ch["equal_pivot_atr_tolerance"])
-    fingerprint = hashlib.sha256(json.dumps({"zigzag": zz, "channel": {k: v for k, v in ch.items() if k != "build_period_candles"}}, sort_keys=True).encode()).hexdigest()[:10]
+    return frame, build_candles, pivots, versions, history
+
+
+def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
+    data = cfg["data"]
+    if candles is None:
+        candles, csv_path = download_chart_data(cfg)
+    else:
+        csv_path = Path(data["cache_dir"]) / f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}.csv"
+    zz, ch = cfg["zigzag"], cfg["channel"]
+    frame, build_candles, pivots, versions, history = calculate_chart_history(cfg, candles)
+    classified = classify_pivots(frame, pivots, zz["atr_period"], ch["equal_pivot_atr_tolerance"])
+    fingerprint = hashlib.sha256(json.dumps({"zigzag": zz, "channel": ch, "signals": cfg["signals"], "used_candles": build_candles}, sort_keys=True).encode()).hexdigest()[:10]
     label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_{ch['regression_mode']}_{ch['view_mode']}_{fingerprint}"
     out = Path(data["results_dir"]) / "charts" / label
     out.mkdir(parents=True, exist_ok=True)
@@ -212,6 +224,36 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     channels = summarize_channels(versions, len(frame), history)
     channels_path = out / "channels.json"
     channels_path.write_text(json.dumps(channels, indent=2, ensure_ascii=False), encoding="utf-8")
+    signal_cfg = cfg["signals"]
+    modes = SIGNAL_MODES if signal_cfg["signal_enabled"] else (signal_cfg["signal_mode"],)
+    horizons = signal_cfg["evaluation_horizons"]
+    signal_horizon = 24 if 24 in horizons else horizons[0]
+    comparison = []
+    for mode in modes:
+        detected, events = detect_signals(frame, history, versions, {**signal_cfg, "signal_mode": mode},
+                                          zz["atr_period"], build_candles)
+        evaluated = evaluate_signals(frame, detected, horizons)
+        for horizon in horizons:
+            rows = signal_statistics(detected, events, evaluated, horizon)
+            comparison.extend({"signal_mode": mode, **row} for row in rows)
+            if mode == signal_cfg["signal_mode"] and horizon == signal_horizon:
+                signals, signal_events, signal_eval, signal_stats = detected, events, evaluated, rows
+    pd.DataFrame(comparison).to_csv(out / "signal_comparison.csv", index=False)
+    (out / "signal_comparison.json").write_text(json.dumps(comparison, indent=2, allow_nan=False), encoding="utf-8")
+    signal_path, signal_eval_path = out / "signals.csv", out / "signal_evaluation.csv"
+    touch_path, signal_json_path = out / "touch_events.csv", out / "signals.json"
+    signal_columns = ("signal_id channel_id channel_version_id touch_version_id channel_direction signal_type signal_mode "
+                      "touch_index touch_time touch_price signal_index signal_time signal_price confirmation_bars "
+                      "atr_at_touch atr_at_signal zone_inner zone_mid zone_outer zone_width channel_width "
+                      "rejection_distance_atr entry_distance_atr distance_to_opposite_zone r2_high r2_low k_high b_high k_low b_low "
+                      "upper_zone_half_width lower_zone_half_width").split()
+    pd.DataFrame(signals, columns=signal_columns).to_csv(signal_path, index=False)
+    signal_eval.to_csv(signal_eval_path, index=False)
+    event_columns = list(dict.fromkeys(("event index time channel_id version_id side signal_mode price reason signal_id "
+                                       "atr_at_touch k_high b_high k_low b_low upper_zone_half_width "
+                                       "lower_zone_half_width").split()))
+    pd.DataFrame(signal_events, columns=event_columns).to_csv(touch_path, index=False)
+    signal_json_path.write_text(json.dumps(signals, indent=2, ensure_ascii=False), encoding="utf-8")
     frozen = next((v for v in reversed(versions) if v.formed_index < build_candles and v.active_until_index >= build_candles and v.completed_at_index is None), None)
     evaluation = evaluate_forecast(frame, frozen, build_candles, ch["evaluation_horizons"], zz["atr_period"],
                                    ch["touch_atr_tolerance"], ch["breakout_atr_tolerance"], touch_mode=ch["touch_mode"])
@@ -222,6 +264,42 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
         color = "#168a70" if bar.close >= bar.open else "#cf5959"
         ax.vlines(i, bar.low, bar.high, color=color, linewidth=0.7)
         ax.add_patch(Rectangle((i - 0.3, min(bar.open, bar.close)), 0.6, max(abs(bar.close - bar.open), 0.01), facecolor=color, edgecolor=color, linewidth=0.4))
+    snapshot_prices = []
+    if signal_cfg["show_signal_snapshots"]:
+        radius = signal_cfg["signal_snapshot_display_bars"]
+        for number, signal in enumerate(signals):
+            long_side = signal["signal_type"] == "LONG"
+            color = "#16a34a" if long_side else "#d22f35"
+            first = max(0, signal["touch_index"] - radius)
+            last = min(build_candles - 1, signal["signal_index"] + radius)
+            x = np.arange(first, last + 1)
+            k, b = ("k_low", "b_low") if long_side else ("k_high", "b_high")
+            half_width = signal["lower_zone_half_width" if long_side else "upper_zone_half_width"]
+            mid = signal[k] * x + signal[b]
+            for offset, style in ((0., "--"), (-half_width, ":"), (half_width, ":")):
+                prices = mid + offset
+                snapshot_prices.append(prices)
+                label = "Signal zone snapshot" if number == 0 and style == "--" else None
+                ax.plot(x, prices, linestyle=style, color=color, alpha=.55, linewidth=1.3, label=label, zorder=6)
+            ax.fill_between(x, mid - half_width, mid + half_width, color=color, alpha=.10, zorder=5)
+    if cfg["signals"]["show_touches"]:
+        for side, marker, caption in (("LONG", r"$\uparrow$", "Lower zone touch"),
+                                      ("SHORT", r"$\downarrow$", "Upper zone touch")):
+            selected = [e for e in signal_events if e["event"] == "TOUCH" and e["side"] == side]
+            if selected:
+                ax.scatter([e["index"] for e in selected], [e["price"] for e in selected],
+                           color="#e2b51d", marker=marker, s=110, zorder=8, label=caption)
+    if cfg["signals"]["show_cancellations"]:
+        cancelled = [e for e in signal_events if e["event"] == "CANCELLED"]
+        if cancelled:
+            ax.scatter([e["index"] for e in cancelled], [float(frame.close.iloc[e["index"]]) for e in cancelled],
+                       color="#777777", marker="x", s=42, zorder=8, label="Cancelled rejection")
+    if cfg["signals"]["show_signals"]:
+        for side, color, marker in (("LONG", "#16a34a", "^"), ("SHORT", "#d22f35", "v")):
+            selected = [s for s in signals if s["signal_type"] == side]
+            if selected:
+                ax.scatter([s["signal_index"] for s in selected], [s["signal_price"] for s in selected],
+                           color=color, marker=marker, s=90, zorder=9, label=f"{side} rejection")
     if not pivots.empty:
         ax.plot(pivots["index"], pivots.price, color="#d79c18", linewidth=1.5, label="Confirmed ZigZag")
         for kind, color, marker in (("HIGH", "#aa3030", "v"), ("LOW", "#0b7259", "^")):
@@ -356,7 +434,7 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     ax.set_xticks(ticks, [str(pd.Timestamp(frame.timestamp.iloc[i]).strftime("%Y-%m-%d %H:%M")) for i in ticks], rotation=30, ha="right")
     # Matplotlib does not reliably include candle patches in autoscaling.
     # Fix both axes from all drawn candle and channel values, with room for edge bars.
-    price_values = [frame.low.to_numpy(dtype=float), frame.high.to_numpy(dtype=float), *plotted_upper, *plotted_lower]
+    price_values = [frame.low.to_numpy(dtype=float), frame.high.to_numpy(dtype=float), *plotted_upper, *plotted_lower, *snapshot_prices]
     if not pivots.empty:
         price_values.append(pivots.price.to_numpy(dtype=float))
     visible_prices = np.concatenate(price_values)
@@ -397,6 +475,9 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                "valid_channel_bars": int(history.valid.sum()), "data_csv": str(csv_path), "pivot_csv": str(pivot_path), "classified_csv": str(classified_path),
                "channel_csv": str(history_path), "versions_json": str(versions_path), "channels_json": str(channels_path),
                "evaluation_csv": str(evaluation_path), "evaluation": json.loads(evaluation.to_json(orient="records")),
+               "signals_csv": str(signal_path), "signal_evaluation_csv": str(signal_eval_path),
+               "touch_events_csv": str(touch_path), "signals_json": str(signal_json_path),
+               "signal_statistics": signal_stats, "signal_comparison": comparison,
                "chart_png": str(chart_path)}
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (out / "config_used.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")

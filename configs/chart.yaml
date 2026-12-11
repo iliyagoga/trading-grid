@@ -57,3 +57,30 @@ channel:
   evaluation_horizon: 24
   max_lookback_bars: null
   view_mode: ALL_CHANNELS
+
+signals:
+  signal_enabled: true
+  signal_mode: REJECTION_MID
+  signal_allowed_states: [CONFIRMED]
+  max_rejection_bars: 3
+  min_rejection_distance_atr: 0.1
+  mid_touch_tolerance_atr: 0.1
+  min_shadow_to_range: 0.3
+  min_shadow_to_body: 1.0
+  short_max_close_position: 0.4
+  long_min_close_position: 0.6
+  min_candle_range_atr: 0.3
+  enable_max_entry_distance: false
+  max_entry_distance_atr: 2.0
+  show_signal_snapshots: true
+  signal_snapshot_display_bars: 12
+  require_directional_candle: true
+  allow_same_candle_rejection: true
+  cancel_on_zone_breakout: true
+  freeze_signal_channel_version: true
+  one_signal_per_touch: true
+  rearm_distance_atr: 1.0
+  evaluation_horizons: [3, 6, 12, 24, 48, 72]
+  show_signals: true
+  show_touches: true
+  show_cancellations: true

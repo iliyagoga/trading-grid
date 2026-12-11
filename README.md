@@ -30,6 +30,10 @@ docker compose run --rm backtest test
 
 ```bash
 docker compose run --rm backtest chart --weight-decay 0.9 --build-period-candles 500
+
+Секция `signals` в `configs/chart.yaml` управляет сигналами от Regression Zones. `REJECTION_INNER` подтверждает отскок по внутренней границе зоны, `REJECTION_MID` использует её центр, `REJECTION_CANDLE` проверяет реакцию свечи. Для `CONFIRMED` каналов UP доступны LONG от нижней зоны, для DOWN — SHORT от верхней. По умолчанию касание фиксирует версию канала, доступную до открытия свечи. Сигнал доступен после закрытия свечи подтверждения. Будущие свечи используются только при оценке уже сформированных сигналов.
+
+Под графиком можно сравнить режимы на общей истории каналов и выбрать горизонт оценки. Выгрузки рядом с графиком: `signals.csv`, `signals.json`, `touch_events.csv`, `signal_evaluation.csv`, `signal_comparison.csv` и `signal_comparison.json`. Исследовательский пресет для ATOM 1H запускается командой `python -m src.main chart --config configs/chart.atom-1h.yaml`.
 docker compose run --rm backtest compare --evaluation-horizon 24
 ```
 

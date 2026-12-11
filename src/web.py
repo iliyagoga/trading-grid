@@ -6,6 +6,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template_string, request, send_from_directory, url_for
 
+from .channel_signals import DEFAULTS as SIGNAL_DEFAULTS
 from .charting import TIMEFRAMES, create_chart, download_chart_data, validate_chart_config
 
 PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Grid Charts</title>
@@ -54,14 +55,76 @@ PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name=
 <label>Горизонт оценки, свечей<select name="evaluation_horizon">{% for h in cfg.channel.evaluation_horizons %}<option value="{{h}}" {% if cfg.channel.evaluation_horizon==h %}selected{% endif %}>{{h}}</option>{% endfor %}</select></label>
 <label>Макс. глубина истории, свечей<input type="number" min="1" step="1" name="max_lookback_bars" value="{{cfg.channel.max_lookback_bars if cfg.channel.max_lookback_bars is not none else ''}}"></label>
 <label>Отображение канала<select name="view_mode"><option value="CURRENT" {% if cfg.channel.view_mode=='CURRENT' %}selected{% endif %}>CURRENT — последняя версия</option><option value="HISTORICAL" {% if cfg.channel.view_mode=='HISTORICAL' %}selected{% endif %}>HISTORICAL — история версий</option><option value="ALL_CHANNELS" {% if cfg.channel.view_mode=='ALL_CHANNELS' %}selected{% endif %}>ALL_CHANNELS — все каналы</option></select></label></div>
-<button name="action" value="download">Загрузить CSV</button><button class="secondary" name="action" value="calculate">Рассчитать и построить график</button></form>
+<fieldset><legend>Торговые сигналы</legend><div class="fields">
+<label>Режим подтверждения<select name="signal_mode">
+{% for mode in ('REJECTION_INNER', 'REJECTION_MID', 'REJECTION_CANDLE') %}
+<option {% if cfg.signals.signal_mode==mode %}selected{% endif %}>{{mode}}</option>
+{% endfor %}</select></label>
+{% for field,caption in [('signal_enabled','Включить сигналы'),('require_directional_candle','Свеча по направлению тренда'),('allow_same_candle_rejection','Отскок на свече касания'),('cancel_on_zone_breakout','Отмена при пробое зоны'),('freeze_signal_channel_version','Фиксировать версию при касании'),('one_signal_per_touch','Один сигнал на касание'),('show_signals','Показывать сигналы'),('show_touches','Показывать касания'),('show_cancellations','Показывать отмены'),('show_signal_snapshots','Исторические зоны сигналов'),('enable_max_entry_distance','Ограничить удаление входа')] %}<label>{{caption}}<select name="{{field}}"><option value="true" {% if cfg.signals[field] %}selected{% endif %}>Да</option><option value="false" {% if not cfg.signals[field] %}selected{% endif %}>Нет</option></select></label>{% endfor %}
+<label>Макс. ожидание отскока, свечей<input type="number" min="0" step="1" name="max_rejection_bars" value="{{cfg.signals.max_rejection_bars}}"></label>
+<label>Минимальный отскок, ATR<input type="number" min="0" step="0.01" name="min_rejection_distance_atr" value="{{cfg.signals.min_rejection_distance_atr}}"></label>
+<label>Удаление для нового касания, ATR<input type="number" min="0" step="0.01" name="rearm_distance_atr" value="{{cfg.signals.rearm_distance_atr}}"></label>
+{% for field,caption,maximum in [
+('mid_touch_tolerance_atr','Допуск касания центра зоны, ATR',none),
+('max_entry_distance_atr','Макс. удаление входа, ATR',none),
+('min_shadow_to_range','Мин. тень / диапазон',1),
+('min_shadow_to_body','Мин. тень / тело',none),
+('short_max_close_position','SHORT · макс. позиция закрытия',1),
+('long_min_close_position','LONG · мин. позиция закрытия',1),
+('min_candle_range_atr','Мин. диапазон свечи, ATR',none)] %}
+<label>{{caption}}<input type="number" min="0" {% if maximum is not none %}max="{{maximum}}"{% endif %}
+step="any" name="{{field}}" value="{{cfg.signals[field] if cfg.signals[field] is not none else ''}}"></label>
+{% endfor %}
+<label>Историческая зона, свечей по краям<input type="number" min="1" step="1" name="signal_snapshot_display_bars" value="{{cfg.signals.signal_snapshot_display_bars}}"></label>
+<small>Пустое поле свечного фильтра отключает его.</small>
+<label>Горизонты оценки, свечей<input name="signal_evaluation_horizons" value="{{cfg.signals.evaluation_horizons|join(', ')}}"></label>
+</div></fieldset><button name="action" value="download">Загрузить CSV</button><button class="secondary" name="action" value="calculate">Рассчитать и построить график</button></form>
 {% if message %}<p class="msg {% if error %}error{% endif %}">{{message}}{% if csv_link %} <a href="{{csv_link}}">Скачать CSV</a>{% endif %}</p>{% endif %}
 {% if chart %}<article class="card" id="selected-chart"><h2>{{chart.instrument}} · {{chart.timeframe}} · {{chart.start_date}} — {{chart.end_date}}</h2><p><a id="data-link" href="{{chart.data_url}}">Данные CSV</a> · <a id="pivot-link" href="{{chart.pivot_url}}">ZigZag CSV</a> · <a id="channel-link" href="{{chart.channel_url}}">История канала CSV</a> · <a id="versions-link" href="{{chart.versions_url}}">Версии JSON</a> · <a id="lifecycle-link" href="{{chart.lifecycle_url}}">Жизненный цикл JSON</a> · <a id="evaluation-link" href="{{chart.evaluation_url}}">Оценка CSV</a> · <a id="image-link" href="{{chart.image_url}}">PNG</a></p><img id="chart-image" class="chart" src="{{chart.image_url}}" alt="График {{chart.instrument}}">
 <div class="sliderrow"><strong>Период построения: <span id="candle-count">{{chart.used_candles}}</span> из {{chart.candles}} свечей</strong><small id="slider-status"></small></div>
-<input class="slider" id="build-slider" type="range" min="1" max="{{chart.candles}}" value="{{chart.used_candles}}" aria-label="Количество свечей для расчёта"><h3>Оценка замороженных зон после ползунка</h3><div style="overflow-x:auto"><table id="forecast-table" border="1" cellpadding="6"><thead><tr><th>Горизонт</th><th>Статус</th><th>Свечей</th><th>Касание верх/низ, %</th><th>Close между зонами, %</th><th>Пробой верх/низ, %</th><th>Заход, ATR</th><th>Пробой, ATR</th><th>События касания верх/низ</th><th>Первое касание верх/низ</th><th>Первый пробой</th><th>Ширина зон верх/низ, ATR</th></tr></thead><tbody></tbody></table></div></article>
+<p><a id="signals-link" href="{{chart.signals_url}}">Сигналы CSV</a> · <a id="signal-eval-link" href="{{chart.signal_evaluation_url}}">Оценка сигналов CSV</a> · <a id="touch-events-link" href="{{chart.touch_events_url}}">Касания и отмены CSV</a> · <a id="signals-json-link" href="{{chart.signals_json_url}}">Сигналы JSON</a></p>
+<input class="slider" id="build-slider" type="range" min="1" max="{{chart.candles}}" value="{{chart.used_candles}}" aria-label="Количество свечей для расчёта"><h3>Сравнение режимов отскока</h3>
+<p><a id="comparison-csv" href="{{chart.comparison_csv_url}}">Сравнение CSV</a> ·
+<a id="comparison-json" href="{{chart.comparison_json_url}}">Сравнение JSON</a></p>
+<label>Горизонт сравнения, свечей<select id="signal-horizon">
+{% for horizon in cfg.signals.evaluation_horizons %}
+<option {% if chart.signal_statistics[0].horizon==horizon %}selected{% endif %}>{{horizon}}</option>
+{% endfor %}
+</select></label>
+<div style="overflow-x:auto"><table border="1" cellpadding="6">
+<thead><tr><th>Режим</th><th>Сторона</th><th>Сигналы</th><th>Касания</th><th>Отмены</th><th>Сигналы / касания, %</th>
+<th>Вход, ATR</th><th>Задержка, свечей</th><th>Полных оценок</th>
+<th>MFE среднее / медиана / P25 / P75</th><th>MAE среднее / медиана / P25 / P75</th>
+<th>Центр, %</th><th>Противоположная зона, %</th><th>Пробой входа, %</th><th>Свечей до центра / зоны</th></tr></thead>
+<tbody id="signal-stats"></tbody></table></div>
+<h3>Оценка замороженных зон после ползунка</h3><div style="overflow-x:auto"><table id="forecast-table" border="1" cellpadding="6"><thead><tr><th>Горизонт</th><th>Статус</th><th>Свечей</th><th>Касание верх/низ, %</th><th>Close между зонами, %</th><th>Пробой верх/низ, %</th><th>Заход, ATR</th><th>Пробой, ATR</th><th>События касания верх/низ</th><th>Первое касание верх/низ</th><th>Первый пробой</th><th>Ширина зон верх/низ, ATR</th></tr></thead><tbody></tbody></table></div></article>
 <script>const slider=document.getElementById('build-slider'),hidden=document.getElementById('build-period-field'),count=document.getElementById('candle-count'),status=document.getElementById('slider-status'),form=document.getElementById('chart-form');let timer=null,busy=false,pending=false;
-async function recalculate(){if(busy){pending=true;return}busy=true;const wanted=slider.value;status.textContent='Пересчёт…';try{const payload=Object.fromEntries(new FormData(form));payload.build_period_candles=wanted;const response=await fetch('/recalculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const result=await response.json();if(!response.ok)throw Error(result.error||'Ошибка расчёта');if(slider.value===wanted){document.getElementById('chart-image').src=result.image_url;document.getElementById('image-link').href=result.image_url;document.getElementById('pivot-link').href=result.pivot_url;document.getElementById('channel-link').href=result.channel_url;document.getElementById('versions-link').href=result.versions_url;document.getElementById('lifecycle-link').href=result.lifecycle_url;document.getElementById('evaluation-link').href=result.evaluation_url;renderMetrics(result.evaluation);status.textContent='Готово'}}catch(error){status.textContent=error.message}finally{busy=false;if(pending){pending=false;recalculate()}}}
+async function recalculate(){if(busy){pending=true;return}busy=true;const wanted=slider.value;status.textContent='Пересчёт…';try{const payload=Object.fromEntries(new FormData(form));payload.build_period_candles=wanted;const response=await fetch('/recalculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const result=await response.json();if(!response.ok)throw Error(result.error||'Ошибка расчёта');if(slider.value===wanted){document.getElementById('chart-image').src=result.image_url;document.getElementById('image-link').href=result.image_url;document.getElementById('pivot-link').href=result.pivot_url;document.getElementById('channel-link').href=result.channel_url;document.getElementById('versions-link').href=result.versions_url;document.getElementById('lifecycle-link').href=result.lifecycle_url;document.getElementById('evaluation-link').href=result.evaluation_url;for(const [id,url] of [['signals-link',result.signals_url],['signal-eval-link',result.signal_evaluation_url],['touch-events-link',result.touch_events_url],['signals-json-link',result.signals_json_url],['comparison-csv',result.comparison_csv_url],['comparison-json',result.comparison_json_url]])document.getElementById(id).href=url;renderMetrics(result.evaluation);signalComparison=result.signal_comparison;renderSignalStats();status.textContent='Готово'}}catch(error){status.textContent=error.message}finally{busy=false;if(pending){pending=false;recalculate()}}}
 function renderMetrics(rows){const body=document.querySelector('#forecast-table tbody');body.replaceChildren();for(const row of rows){const tr=document.createElement('tr');for(const value of [row.horizon,row.status,row.evaluated_candles,`${fmt(row.upper_zone_touch_pct)}/${fmt(row.lower_zone_touch_pct)}`,row.inner_channel_close_pct,`${fmt(row.upper_zone_breakout_pct)}/${fmt(row.lower_zone_breakout_pct)}`,row.mean_zone_penetration_atr,row.mean_zone_breakout_depth_atr,`${row.upper_zone_touch_events}/${row.lower_zone_touch_events}`,`${fmt(row.bars_to_first_upper_zone_touch)}/${fmt(row.bars_to_first_lower_zone_touch)}`,row.bars_to_first_zone_breakout,`${fmt(row.upper_zone_width_atr)}/${fmt(row.lower_zone_width_atr)}`]){const td=document.createElement('td');td.textContent=fmt(value);tr.appendChild(td)}body.appendChild(tr)}}function fmt(value){return value==null?'—':typeof value==='number'?Number(value.toFixed(2)):value}
+let signalComparison = {{chart.signal_comparison|tojson}};
+const signalHorizon = document.getElementById('signal-horizon');
+function renderSignalStats() {
+    const body = document.getElementById('signal-stats');
+    body.replaceChildren();
+    const selected = Number(signalHorizon.value);
+    const horizons = [...new Set(signalComparison.map(row => row.horizon))];
+    if (horizons.join() !== Array.from(signalHorizon.options, option => option.value).join()) {
+        signalHorizon.replaceChildren(...horizons.map(horizon => new Option(horizon, horizon)));
+        signalHorizon.value = horizons.includes(selected) ? selected : horizons.includes(24) ? 24 : horizons[0];
+    }
+    const metrics = (row, metric) => ['mean', 'median', 'p25', 'p75'].map(key => fmt(row[metric+'_'+key])).join(' / ');
+    for (const row of signalComparison.filter(row => row.horizon === Number(signalHorizon.value))) {
+        const tr = body.insertRow();
+        for (const value of [
+            row.signal_mode, row.side, row.signals, row.touches, row.cancelled, row.touch_to_signal_pct,
+            row.mean_entry_distance_atr, row.mean_confirmation_bars, row.complete_evaluations,
+            metrics(row, 'mfe'), metrics(row, 'mae'), row.mid_reached_pct, row.opposite_reached_pct,
+            row.entry_breakout_pct, [row.mean_bars_to_mid, row.mean_bars_to_opposite].map(fmt).join(' / ')
+        ]) tr.insertCell().textContent = fmt(value);
+    }
+}
+signalHorizon.addEventListener('change', renderSignalStats);
+renderSignalStats();
 renderMetrics({{chart.evaluation|tojson}});slider.addEventListener('input',()=>{hidden.value=slider.value;count.textContent=slider.value;clearTimeout(timer);timer=setTimeout(recalculate,300)});</script>{% endif %}
 </main></body></html>"""
 
@@ -83,6 +146,11 @@ def create_app(base_cfg: dict) -> Flask:
         for old, new in (("min_high_pivots", "confirmed_min_high_pivots"), ("min_low_pivots", "confirmed_min_low_pivots")):
             if old in values and new not in values:
                 cfg["channel"][new] = values[old]
+        for field in SIGNAL_DEFAULTS.keys() - {"signal_allowed_states", "evaluation_horizons"}:
+            if field in values:
+                cfg["signals"][field] = values[field]
+        if "signal_evaluation_horizons" in values:
+            cfg["signals"]["evaluation_horizons"] = [int(x.strip()) for x in str(values["signal_evaluation_horizons"]).split(",")]
         return validate_chart_config(cfg)
 
     def chart_payload(result: dict) -> dict:
@@ -94,7 +162,13 @@ def create_app(base_cfg: dict) -> Flask:
                 "channel_url": url_for("chart_file", filename=f"{folder}/channel_history.csv"),
                 "versions_url": url_for("chart_file", filename=f"{folder}/channel_versions.json"),
                 "lifecycle_url": url_for("chart_file", filename=f"{folder}/channels.json"),
-                "evaluation_url": url_for("chart_file", filename=f"{folder}/forecast_evaluation.csv")}
+                "evaluation_url": url_for("chart_file", filename=f"{folder}/forecast_evaluation.csv"),
+                "signals_url": url_for("chart_file", filename=f"{folder}/signals.csv"),
+                "signal_evaluation_url": url_for("chart_file", filename=f"{folder}/signal_evaluation.csv"),
+                "touch_events_url": url_for("chart_file", filename=f"{folder}/touch_events.csv"),
+                "comparison_csv_url": url_for("chart_file", filename=f"{folder}/signal_comparison.csv"),
+                "comparison_json_url": url_for("chart_file", filename=f"{folder}/signal_comparison.json"),
+                "signals_json_url": url_for("chart_file", filename=f"{folder}/signals.json")}
 
     @app.route("/", methods=["GET", "POST"])
     def index():
