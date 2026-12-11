@@ -7,6 +7,7 @@ data:
   results_dir: results
 
 zigzag:
+  # Fixed in the research form; edit here only when changing the baseline.
   deviation_mode: ATR
   deviation: 5.0
   atr_period: 14
@@ -14,6 +15,7 @@ zigzag:
   depth: 10
 
 channel:
+  # The form exposes selected research factors; other values stay fixed here.
   build_period_candles: null
   regression_mode: STABLE_WLS
   weight_decay: 0.9
@@ -70,6 +72,7 @@ channel:
   show_confirmed_signals: true
 
 signals:
+  # Signal and health defaults hidden from the research form remain fixed here.
   signal_enabled: true
   signal_mode: REJECTION_MID
   signal_allowed_states: [CONFIRMED]

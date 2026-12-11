@@ -31,9 +31,13 @@ def test_slider_recalculates_from_prefix_and_extends_channel(tmp_path):
     assert 'id="forecast-table"' in page.text
     assert 'name="weight_decay"' in page.text
     assert 'name="evaluation_horizon"' in page.text
+    assert 'name="depth"' not in page.text
+    assert 'name="stability_anchor_count"' not in page.text
+    assert 'name="health_healthy_threshold"' not in page.text
     values = {"instrument": "BTC-USDT-SWAP", "timeframe": "1H", "start_date": "2025-01-01",
-              "end_date": "2025-01-02", "deviation_mode": "percent", "deviation": "10", "atr_period": "2",
-              "min_bars_between_pivots": "1", "depth": "1", "min_high_pivots": "3", "min_low_pivots": "3",
+              "end_date": "2025-01-02", "deviation_mode": "ATR", "deviation": "10", "atr_period": "99",
+              "min_bars_between_pivots": "99", "depth": "99", "stability_anchor_count": "99",
+              "min_high_pivots": "3", "min_low_pivots": "3",
               "max_structure_violations": "1", "equal_pivot_atr_tolerance": "0.2", "max_lookback_bars": "",
               "view_mode": "CURRENT", "build_period_candles": "12"}
     response = client.post("/recalculate", json=values)
@@ -41,6 +45,10 @@ def test_slider_recalculates_from_prefix_and_extends_channel(tmp_path):
     result = response.json
     assert result["used_candles"] == 12
     assert result["candles"] == 16
+    assert result["deviation_mode"] == "percent"
+    assert result["atr_period"] == 2
+    assert result["depth"] == 1
+    assert result["stability_anchor_count"] == 30
     assert len(result["evaluation"]) == 5
     assert result["evaluation"][0]["horizon"] == 12
     pivots = pd.read_csv(result["pivot_csv"])
