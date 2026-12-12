@@ -46,7 +46,18 @@ PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name=
 <label>{{caption}}<select name="{{field}}"><option value="true" {% if cfg.signals[field] %}selected{% endif %}>Да</option><option value="false" {% if not cfg.signals[field] %}selected{% endif %}>Нет</option></select></label>
 {% endfor %}
 <label data-rearm-field>Удаление для нового касания, ATR<input type="number" min="0" step="0.01" name="rearm_distance_atr" value="{{cfg.signals.rearm_distance_atr}}"></label>
-</div></fieldset><button name="action" value="download">Загрузить CSV</button><button class="secondary" name="action" value="calculate">Рассчитать и построить график</button></form>
+</div></fieldset>
+<fieldset><legend>Торговый бэктест</legend><div class="fields">
+{% for field,caption in [('backtest_enabled','Включить бэктест'),('holding_study_enabled','Исследование удержания'),('show_timeout_extensions','Продолжения TIMEOUT на графике'),('enable_min_risk_reward','Мин. Risk/Reward'),('enable_funding','Учитывать funding'),('show_trades','Сделки на графике'),('enable_health_exit','Выход по Trend Health'),('enable_channel_completed_exit','Выход при завершении канала'),('enable_channel_breakout_exit','Выход при пробое канала')] %}
+<label>{{caption}}<select name="trade_{{field}}"><option value="true" {% if cfg.trade_backtest[field] %}selected{% endif %}>Да</option><option value="false" {% if not cfg.trade_backtest[field] %}selected{% endif %}>Нет</option></select></label>
+{% endfor %}
+<label>TP для графика<select name="trade_tp_mode">{% for mode in ('RISK_REWARD','CHANNEL_WIDTH','OPPOSITE_ZONE') %}<option {% if cfg.trade_backtest.tp_mode==mode %}selected{% endif %}>{{mode}}</option>{% endfor %}</select></label>
+<label>Размер позиции<select name="trade_position_sizing_mode">{% for mode in ('FIXED_RISK','FIXED_MARGIN') %}<option {% if cfg.trade_backtest.position_sizing_mode==mode %}selected{% endif %}>{{mode}}</option>{% endfor %}</select></label>
+{% for field,caption in [('sl_buffer_atr','Запас SL, ATR'),('risk_reward','TP Risk/Reward'),('tp_channel_fraction','TP доля ширины'),('min_risk_reward','Минимальный Risk/Reward'),('max_holding_bars','Макс. свечей удержания'),('initial_capital','Начальный капитал, USDT'),('leverage','Плечо'),('risk_per_trade','Риск на сделку'),('margin_fraction','Доля маржи'),('max_margin_fraction','Макс. доля маржи'),('entry_fee_rate','Комиссия входа'),('exit_fee_rate','Комиссия выхода'),('slippage_bps','Проскальзывание, bps'),('min_sl_distance_atr','Мин. расстояние SL, ATR'),('max_sl_distance_atr','Макс. расстояние SL, ATR')] %}
+<label>{{caption}}<input type="number" step="any" min="0" name="trade_{{field}}" value="{{cfg.trade_backtest[field] if cfg.trade_backtest[field] is not none else ''}}"></label>
+{% endfor %}
+</div><small>Пустые поля лимитов SL и длительности отключают ограничения. Сравнение всегда рассчитывает все три TP-модели независимо.</small></fieldset>
+<button name="action" value="download">Загрузить CSV</button><button class="secondary" name="action" value="calculate">Рассчитать и построить график</button></form>
 <script>
 const researchForm=document.getElementById('chart-form');
 function updateResearchFields(){
@@ -64,6 +75,14 @@ updateResearchFields();
 <div id="chart-markers" class="chart-markers"></div><div id="chart-tip" class="chart-tip" role="tooltip" hidden></div></div>
 <div class="sliderrow"><strong>Период построения: <span id="candle-count">{{chart.used_candles}}</span> из {{chart.candles}} свечей</strong><small id="slider-status"></small></div>
 <p><a id="signals-link" href="{{chart.signals_url}}">Сигналы CSV</a> · <a id="signal-eval-link" href="{{chart.signal_evaluation_url}}">Оценка сигналов CSV</a> · <a id="touch-events-link" href="{{chart.touch_events_url}}">Касания и отмены CSV</a> · <a id="signals-json-link" href="{{chart.signals_json_url}}">Сигналы JSON</a></p>
+{% if chart.trade_backtest.enabled %}<h3>Торговый бэктест</h3>
+<p><a id="trade-comparison-link" href="{{chart.trade_comparison_url}}">Сравнение TP CSV</a> · <a id="trade-exits-link" href="{{chart.trade_exits_url}}">Совпадающие сигналы CSV</a> · <a id="trade-config-link" href="{{chart.trade_config_url}}">Конфиг YAML</a></p>
+<div style="overflow-x:auto"><table border="1" cellpadding="6"><thead><tr><th>TP</th><th>Сделок</th><th>Прибыль, USDT</th><th>Win Rate, %</th><th>Profit Factor</th><th>Макс. просадка, %</th><th>Пропущено</th><th>Сделки / капитал / графики</th></tr></thead><tbody id="trade-results">
+{% for row in chart.trade_backtest.comparison %}<tr><td>{{row.tp_mode}}</td><td>{{row.closed_trades}}</td><td>{{'%.2f'|format(row.net_profit)}}</td><td>{{row.win_rate_pct if row.win_rate_pct is not none else '—'}}</td><td>{{row.profit_factor if row.profit_factor is not none else '—'}}</td><td>{{row.max_drawdown_pct}}</td><td>{{row.skipped_signals}}</td><td><a href="{{chart.trade_urls[row.tp_mode].trades}}">CSV</a> · <a href="{{chart.trade_urls[row.tp_mode].equity}}">Equity</a> · <a href="{{chart.trade_urls[row.tp_mode].performance}}">PNG</a></td></tr>{% endfor %}
+</tbody></table></div>{% endif %}
+{% if chart.holding_research.enabled %}<h3>Сравнение длительности удержания · OPPOSITE_ZONE</h3>
+<p><a id="holding-comparison-link" href="{{chart.holding_urls.comparison}}">Сравнение CSV</a> · <a id="holding-timeouts-link" href="{{chart.holding_urls.timeouts}}">TIMEOUT CSV</a> · <a id="holding-trades-link" href="{{chart.holding_urls.trades}}">Сделки CSV</a> · <a id="holding-skipped-link" href="{{chart.holding_urls.skipped}}">Пропущенные сигналы CSV</a> · <a id="holding-equity-link" href="{{chart.holding_urls.equity}}">Equity CSV</a> · <a id="holding-chart-link" href="{{chart.holding_urls.chart}}">Графики PNG</a></p>
+<div style="overflow-x:auto"><table border="1" cellpadding="6"><thead><tr><th>Свечей</th><th>Сделок</th><th>Доходность, %</th><th>Win Rate, %</th><th>Profit Factor</th><th>Просадка, %</th><th>TIMEOUT</th><th>SL</th><th>TP</th><th>Пропущено</th></tr></thead><tbody id="holding-results">{% for row in chart.holding_research.comparison %}<tr><td>{{row.holding_period}}</td><td>{{row.opened_trades}}</td><td>{{'%.2f'|format(row.net_profit_pct)}}</td><td>{{row.win_rate_pct}}</td><td>{{row.profit_factor}}</td><td>{{row.max_drawdown_pct}}</td><td>{{row.exit_TIMEOUT}}</td><td>{{row.exit_STOP_LOSS}}</td><td>{{row.exit_TAKE_PROFIT}}</td><td>{{row.skipped_position_open}}</td></tr>{% endfor %}</tbody></table></div>{% endif %}
 <input class="slider" id="build-slider" type="range" min="1" max="{{chart.candles}}" value="{{chart.used_candles}}" aria-label="Количество свечей для расчёта"><h3>Сравнение режимов отскока</h3>
 <p><a id="comparison-csv" href="{{chart.comparison_csv_url}}">Сравнение CSV</a> ·
 <a id="comparison-json" href="{{chart.comparison_json_url}}">Сравнение JSON</a></p>
@@ -94,7 +113,9 @@ updateResearchFields();
 <p>{% for name,caption in discovery_downloads %}<a id="download-{{name}}" href="{{chart.discovery_urls[name]}}">{{caption}}</a>{% if not loop.last %} · {% endif %}{% endfor %}</p>
 <h3>Оценка замороженных зон после ползунка</h3><div style="overflow-x:auto"><table id="forecast-table" border="1" cellpadding="6"><thead><tr><th>Горизонт</th><th>Статус</th><th>Свечей</th><th>Касание верх/низ, %</th><th>Close между зонами, %</th><th>Пробой верх/низ, %</th><th>Заход, ATR</th><th>Пробой, ATR</th><th>События касания верх/низ</th><th>Первое касание верх/низ</th><th>Первый пробой</th><th>Ширина зон верх/низ, ATR</th></tr></thead><tbody></tbody></table></div></article>
 <script>const slider=document.getElementById('build-slider'),hidden=document.getElementById('build-period-field'),count=document.getElementById('candle-count'),status=document.getElementById('slider-status'),form=document.getElementById('chart-form');let timer=null,busy=false,pending=false;
-async function recalculate(){if(busy){pending=true;return}busy=true;const wanted=slider.value;status.textContent='Пересчёт…';try{const payload=Object.fromEntries(new FormData(form));payload.build_period_candles=wanted;const response=await fetch('/recalculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const result=await response.json();if(!response.ok)throw Error(result.error||'Ошибка расчёта');if(slider.value===wanted){document.getElementById('chart-image').src=result.image_url;document.getElementById('image-link').href=result.image_url;document.getElementById('pivot-link').href=result.pivot_url;document.getElementById('channel-link').href=result.channel_url;document.getElementById('versions-link').href=result.versions_url;document.getElementById('lifecycle-link').href=result.lifecycle_url;document.getElementById('evaluation-link').href=result.evaluation_url;for(const [id,url] of [['signals-link',result.signals_url],['signal-eval-link',result.signal_evaluation_url],['touch-events-link',result.touch_events_url],['signals-json-link',result.signals_json_url],['comparison-csv',result.comparison_csv_url],['comparison-json',result.comparison_json_url]])document.getElementById(id).href=url;renderMetrics(result.evaluation);signalComparison=result.signal_comparison;filterComparison=result.filter_comparison;renderSignalStats();renderMarkers(result.signal_markers);updateFilterLinks(result);for(const [name,url] of Object.entries(result.discovery_urls))document.getElementById("download-"+name).href=url;status.textContent='Готово'}}catch(error){status.textContent=error.message}finally{busy=false;if(pending){pending=false;recalculate()}}}
+async function recalculate(){if(busy){pending=true;return}busy=true;const wanted=slider.value;status.textContent='Пересчёт…';try{const payload=Object.fromEntries(new FormData(form));payload.build_period_candles=wanted;const response=await fetch('/recalculate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const result=await response.json();if(!response.ok)throw Error(result.error||'Ошибка расчёта');if(slider.value===wanted){document.getElementById('chart-image').src=result.image_url;document.getElementById('image-link').href=result.image_url;document.getElementById('pivot-link').href=result.pivot_url;document.getElementById('channel-link').href=result.channel_url;document.getElementById('versions-link').href=result.versions_url;document.getElementById('lifecycle-link').href=result.lifecycle_url;document.getElementById('evaluation-link').href=result.evaluation_url;for(const [id,url] of [['signals-link',result.signals_url],['signal-eval-link',result.signal_evaluation_url],['touch-events-link',result.touch_events_url],['signals-json-link',result.signals_json_url],['comparison-csv',result.comparison_csv_url],['comparison-json',result.comparison_json_url]])document.getElementById(id).href=url;renderMetrics(result.evaluation);renderTradeResults(result);renderHoldingResults(result);signalComparison=result.signal_comparison;filterComparison=result.filter_comparison;renderSignalStats();renderMarkers(result.signal_markers);updateFilterLinks(result);for(const [name,url] of Object.entries(result.discovery_urls))document.getElementById("download-"+name).href=url;status.textContent='Готово'}}catch(error){status.textContent=error.message}finally{busy=false;if(pending){pending=false;recalculate()}}}
+function renderHoldingResults(result){const body=document.getElementById('holding-results');if(!body||!result.holding_research.enabled)return;body.replaceChildren();for(const [name,url] of Object.entries(result.holding_urls)){const link=document.getElementById('holding-'+name+'-link');if(link)link.href=url}for(const row of result.holding_research.comparison){const tr=document.createElement('tr');for(const value of [row.holding_period,row.opened_trades,row.net_profit_pct,row.win_rate_pct,row.profit_factor,row.max_drawdown_pct,row.exit_TIMEOUT,row.exit_STOP_LOSS,row.exit_TAKE_PROFIT,row.skipped_position_open]){const td=document.createElement('td');td.textContent=fmt(value);tr.appendChild(td)}body.appendChild(tr)}}
+function renderTradeResults(result){const body=document.getElementById('trade-results');if(!body||!result.trade_backtest.enabled)return;body.replaceChildren();for(const [id,url] of [['trade-comparison-link',result.trade_comparison_url],['trade-exits-link',result.trade_exits_url],['trade-config-link',result.trade_config_url]])document.getElementById(id).href=url;for(const row of result.trade_backtest.comparison){const tr=document.createElement('tr');for(const value of [row.tp_mode,row.closed_trades,row.net_profit,row.win_rate_pct,row.profit_factor,row.max_drawdown_pct,row.skipped_signals]){const td=document.createElement('td');td.textContent=fmt(value);tr.appendChild(td)}const links=document.createElement('td');for(const [label,url] of [['CSV',result.trade_urls[row.tp_mode].trades],['Equity',result.trade_urls[row.tp_mode].equity],['PNG',result.trade_urls[row.tp_mode].performance]]){const a=document.createElement('a');a.textContent=label;a.href=url;links.append(a,document.createTextNode(' '))}tr.appendChild(links);body.appendChild(tr)}}
 function renderMetrics(rows){const body=document.querySelector('#forecast-table tbody');body.replaceChildren();for(const row of rows){const tr=document.createElement('tr');for(const value of [row.horizon,row.status,row.evaluated_candles,`${fmt(row.upper_zone_touch_pct)}/${fmt(row.lower_zone_touch_pct)}`,row.inner_channel_close_pct,`${fmt(row.upper_zone_breakout_pct)}/${fmt(row.lower_zone_breakout_pct)}`,row.mean_zone_penetration_atr,row.mean_zone_breakout_depth_atr,`${row.upper_zone_touch_events}/${row.lower_zone_touch_events}`,`${fmt(row.bars_to_first_upper_zone_touch)}/${fmt(row.bars_to_first_lower_zone_touch)}`,row.bars_to_first_zone_breakout,`${fmt(row.upper_zone_width_atr)}/${fmt(row.lower_zone_width_atr)}`]){const td=document.createElement('td');td.textContent=fmt(value);tr.appendChild(td)}body.appendChild(tr)}}function fmt(value){return value==null?'—':typeof value==='number'?Number(value.toFixed(2)):value}
 let signalComparison = {{chart.signal_comparison|tojson}};
 let filterComparison = {{chart.filter_comparison|tojson}};
@@ -217,10 +238,28 @@ def create_app(base_cfg: dict) -> Flask:
             cfg["channel"]["zone_atr_multiplier"] = base_cfg["channel"]["zone_atr_multiplier"]
         if str(cfg["signals"]["enable_adaptive_rearm"]).lower() in ("false", "0", "off"):
             cfg["signals"]["rearm_distance_atr"] = base_cfg["signals"]["rearm_distance_atr"]
+        for field in ("backtest_enabled", "tp_mode", "sl_buffer_atr", "risk_reward",
+                      "tp_channel_fraction", "enable_min_risk_reward", "min_risk_reward",
+                      "max_holding_bars", "initial_capital", "leverage", "position_sizing_mode",
+                      "risk_per_trade", "margin_fraction", "max_margin_fraction", "entry_fee_rate",
+                      "exit_fee_rate", "slippage_bps", "enable_funding", "show_trades",
+                      "enable_health_exit", "enable_channel_completed_exit",
+                      "enable_channel_breakout_exit", "min_sl_distance_atr", "max_sl_distance_atr",
+                      "holding_study_enabled", "show_timeout_extensions"):
+            key = f"trade_{field}"
+            if key in values:
+                value = values[key]
+                cfg["trade_backtest"][field] = None if value == "" and field in (
+                    "max_holding_bars", "min_sl_distance_atr", "max_sl_distance_atr") else value
         return validate_chart_config(cfg)
 
     def chart_payload(result: dict) -> dict:
         folder = Path(result["chart_png"]).parent.name
+        trade_urls = {
+            mode: {"trades": url_for("chart_file", filename=f"{folder}/trade_backtest/{mode.lower()}/trades.csv"),
+                   "equity": url_for("chart_file", filename=f"{folder}/trade_backtest/{mode.lower()}/equity_curve.csv"),
+                   "performance": url_for("chart_file", filename=f"{folder}/trade_backtest/{mode.lower()}/performance.png")}
+            for mode in ("RISK_REWARD", "CHANNEL_WIDTH", "OPPOSITE_ZONE")}
         return {**result,
                 "image_url": url_for("chart_file", filename=f"{folder}/chart.png", v=Path(result["chart_png"]).stat().st_mtime_ns),
                 "data_url": url_for("data_file", filename=Path(result["data_csv"]).name),
@@ -239,7 +278,18 @@ def create_app(base_cfg: dict) -> Flask:
                     ("filtered", "filtered_signals"), ("filter_comparison", "filter_comparison"))},
                 "discovery_urls": {name: url_for("chart_file", filename=f"{folder}/{name}.csv")
                                    for name, _ in DISCOVERY_DOWNLOADS},
-                "signals_json_url": url_for("chart_file", filename=f"{folder}/signals.json")}
+                "signals_json_url": url_for("chart_file", filename=f"{folder}/signals.json"),
+                "trade_comparison_url": url_for("chart_file", filename=f"{folder}/trade_backtest/backtest_comparison.csv"),
+                "trade_exits_url": url_for("chart_file", filename=f"{folder}/trade_backtest/trade_exit_comparison.csv"),
+                "trade_config_url": url_for("chart_file", filename=f"{folder}/trade_backtest/backtest_config.yaml"),
+                "trade_urls": trade_urls,
+                "holding_urls": {name: url_for("chart_file", filename=f"{folder}/holding_research/{file}")
+                                 for name, file in (("comparison", "holding_period_comparison.csv"),
+                                                    ("timeouts", "timeout_trade_analysis.csv"),
+                                                    ("trades", "holding_period_trade_comparison.csv"),
+                                                    ("skipped", "holding_period_skipped_signals.csv"),
+                                                    ("equity", "holding_period_equity_curves.csv"),
+                                                    ("chart", "holding_period_charts.png"))}}
 
     @app.route("/", methods=["GET", "POST"])
     def index():

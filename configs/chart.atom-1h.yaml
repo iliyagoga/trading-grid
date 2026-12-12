@@ -128,3 +128,42 @@ signals:
   show_rearm_points: true
   show_rearm_level: false
   show_trend_health: true
+
+trade_backtest:
+  backtest_enabled: true
+  entry_mode: NEXT_CANDLE_OPEN
+  sl_mode: CHANNEL_STRUCTURE_ATR
+  sl_buffer_atr: 1.0
+  tp_mode: RISK_REWARD
+  backtest_tp_modes: [RISK_REWARD, CHANNEL_WIDTH, OPPOSITE_ZONE]
+  risk_reward: 2.0
+  tp_channel_fraction: 0.5
+  enable_min_risk_reward: false
+  min_risk_reward: 2.0
+  min_sl_distance_atr: null
+  max_sl_distance_atr: null
+  max_holding_bars: 72
+  initial_capital: 1000.0
+  leverage: 3.0
+  position_sizing_mode: FIXED_RISK
+  risk_per_trade: 0.01
+  margin_fraction: 0.20
+  max_margin_fraction: 0.50
+  max_open_positions_per_asset: 1
+  entry_fee_rate: 0.0005
+  exit_fee_rate: 0.0005
+  slippage_bps: 2.0
+  enable_funding: false
+  funding_csv: null
+  instrument_spec: AUTO
+  intrabar_conflict_mode: STOP_FIRST
+  enable_break_even: false
+  enable_trailing_stop: false
+  enable_partial_close: false
+  enable_health_exit: false
+  enable_channel_completed_exit: false
+  enable_channel_breakout_exit: false
+  show_trades: true
+  holding_study_enabled: false
+  holding_periods: [72, 120, 168, 336, null]
+  show_timeout_extensions: false

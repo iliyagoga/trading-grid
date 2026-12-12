@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+from functools import lru_cache
 from pathlib import Path
 import re
 
@@ -23,8 +24,22 @@ from .regression_zones import ZONE_MODES, RESIDUAL_METRICS, TOUCH_MODES
 from .channel_signals import (SIGNAL_MODES, _atr as signal_atr, compare_signal_filters,
                               validate_signal_config, detect_signals, evaluate_signals, signal_statistics)
 from .trend_health import SCORE_FIELDS, assess_trend_health
+from .trade_backtest import validate_trade_config, run_trade_backtest
+from .holding_research import run_holding_research
 
 TIMEFRAMES = ("1m", "5m", "15m", "1H", "4H", "1D")
+
+
+@lru_cache(maxsize=32)
+def _current_instrument_spec(instrument: str) -> dict | None:
+    from .market_data import fetch_instrument
+    try:
+        value = fetch_instrument(instrument)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return {"ctVal": value.ct_val, "ctValCcy": value.ct_val_ccy,
+            "lotSz": value.lot_sz, "minSz": value.min_sz, "tickSz": value.tick_sz,
+            "ctType": value.ct_type, "base_currency": instrument.split("-")[0]}
 
 
 def load_chart_config(path: str | Path) -> dict:
@@ -188,6 +203,7 @@ def validate_chart_config(cfg: dict) -> dict:
     channel.setdefault("view_mode", "CURRENT")
     if channel["view_mode"] not in ("CURRENT", "HISTORICAL", "ALL_CHANNELS"):
         raise ValueError("channel.view_mode must be CURRENT, HISTORICAL or ALL_CHANNELS")
+    cfg["trade_backtest"] = validate_trade_config(cfg.get("trade_backtest"))
     data.setdefault("cache_dir", "data")
     data.setdefault("results_dir", "results")
     return cfg
@@ -255,7 +271,8 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     diagnostics = {}
     frame, build_candles, pivots, versions, history = calculate_chart_history(cfg, candles, diagnostics=diagnostics)
     classified = diagnostics["classified"]
-    fingerprint = hashlib.sha256(json.dumps({"zigzag": zz, "channel": ch, "signals": cfg["signals"], "used_candles": build_candles}, sort_keys=True).encode()).hexdigest()[:10]
+    fingerprint = hashlib.sha256(json.dumps({"zigzag": zz, "channel": ch, "signals": cfg["signals"],
+                                            "trade_backtest": cfg["trade_backtest"], "used_candles": build_candles}, sort_keys=True).encode()).hexdigest()[:10]
     label = f"{data['instrument']}_{data['timeframe']}_{data['start_date']}_{data['end_date']}_{zz['deviation_mode']}_{zz['deviation']:g}_{ch['regression_mode']}_{ch['view_mode']}_{fingerprint}"
     out = Path(data["results_dir"]) / "charts" / label
     out.mkdir(parents=True, exist_ok=True)
@@ -334,6 +351,26 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
     pd.DataFrame([e for e in signal_events if not e["event"].startswith("REARM_")],
                  columns=[*event_columns, "touch_index", *context_fields]).to_csv(touch_path, index=False)
     signal_json_path.write_text(json.dumps(signals, indent=2, ensure_ascii=False), encoding="utf-8")
+    trade_cfg = cfg["trade_backtest"]
+    funding = None
+    if trade_cfg["enable_funding"] and trade_cfg.get("funding_csv"):
+        funding = pd.read_csv(trade_cfg["funding_csv"], parse_dates=["timestamp"])
+    spec = trade_cfg.get("instrument_spec")
+    if spec == "AUTO" and trade_cfg["backtest_enabled"]:
+        spec = _current_instrument_spec(data["instrument"])
+    elif spec is not None:
+        spec = {**spec, "base_currency": data["instrument"].split("-")[0]}
+    trade_cfg = {**trade_cfg, "instrument_spec": spec}
+    trade_result = run_trade_backtest(frame, signals, trade_cfg, history=history,
+                                      health=health, funding=funding, spec=spec,
+                                      calculation_end=build_candles, output=out / "trade_backtest")
+    holding_result = run_holding_research(frame, signals, trade_cfg, history=history,
+                                          health=health, funding=funding, spec=spec,
+                                          calculation_end=build_candles, output=out / "holding_research")
+    if holding_result["enabled"] and trade_cfg["max_holding_bars"] == 72:
+        ordinary = trade_result["runs"].get("OPPOSITE_ZONE")
+        if ordinary is not None and ordinary["trades"] != holding_result["runs"]["72"]["trades"]:
+            raise RuntimeError("72-bar holding study differs from the original OPPOSITE_ZONE backtest")
     from .channel_discovery import export_discovery
     export_discovery(out, cfg, frame, build_candles, versions, history, diagnostics, signals, signal_eval)
     frozen = next((v for v in reversed(versions) if v.formed_index < build_candles and v.active_until_index >= build_candles and v.completed_at_index is None), None)
@@ -580,11 +617,52 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                 bbox=dict(facecolor="white", alpha=0.85, edgecolor="none"))
     if build_candles < len(frame):
         ax.axvline(build_candles - 0.5, color="#777777", linestyle=":", linewidth=1.2, label="Build period end")
+    trade_prices = []
+    if trade_result["enabled"] and cfg["trade_backtest"]["show_trades"]:
+        selected_run = trade_result["runs"].get(cfg["trade_backtest"]["tp_mode"])
+        if selected_run is not None:
+            for number, trade in enumerate(selected_run["trades"]):
+                first, last = trade["entry_index"], trade["exit_index"]
+                if last is None:
+                    continue
+                side = trade["side"]
+                color = "#168a70" if side == "LONG" else "#cf5959"
+                exit_color = "#16a34a" if trade["net_pnl"] > 0 else "#b91c1c"
+                ax.fill_between([first, last + .5], trade["entry_price"], trade["stop_loss"], color="#ef4444", alpha=.07)
+                ax.fill_between([first, last + .5], trade["entry_price"], trade["take_profit"], color="#22c55e", alpha=.06)
+                ax.hlines(trade["stop_loss"], first, last + .5, color="#b91c1c", linewidth=.8, linestyle="--",
+                          label="Trade SL" if number == 0 else None)
+                ax.hlines(trade["take_profit"], first, last + .5, color="#16a34a", linewidth=.8, linestyle="--",
+                          label="Trade TP" if number == 0 else None)
+                ax.scatter(first, trade["entry_price"], marker="^" if side == "LONG" else "v", color=color,
+                           s=65, zorder=10, label=f"Trade {side} entry" if number == 0 else None)
+                ax.scatter(last, trade["exit_price"], marker="x", color=exit_color, s=60, zorder=10,
+                           label="Trade exit" if number == 0 else None)
+                ax.annotate(f"{trade['pnl_pct_margin']:+.1f}% / {trade['realized_r']:+.1f}R",
+                            (last, trade["exit_price"]), xytext=(3, 5), textcoords="offset points", fontsize=7,
+                            color=exit_color)
+                trade_prices.extend((trade["entry_price"], trade["stop_loss"], trade["take_profit"], trade["exit_price"]))
+    if holding_result["enabled"] and cfg["trade_backtest"]["show_timeout_extensions"]:
+        for number, row in enumerate(holding_result["timeout_analysis"]):
+            source = next((trade for trade in holding_result["runs"]["72"]["trades"]
+                           if trade["signal_id"] == row["signal_id"]), None)
+            if source is None:
+                continue
+            start = source["exit_index"]
+            end_index = next((i for i in range(start, build_candles)
+                              if str(frame.timestamp.iloc[i]) == row["extended_exit_time"]), start)
+            ax.plot([start, end_index], [source["exit_price"], row["extended_exit_price"]],
+                    color="#6366f1", linestyle=":", linewidth=1.4,
+                    label="Hypothetical timeout continuation" if number == 0 else None)
+            ax.scatter(end_index, row["extended_exit_price"], marker="o", facecolors="none",
+                       edgecolors="#6366f1", s=80, zorder=10,
+                       label="Hypothetical exit" if number == 0 else None)
     ticks = np.unique(np.linspace(0, len(frame) - 1, min(9, len(frame)), dtype=int))
     ax.set_xticks(ticks, [str(pd.Timestamp(frame.timestamp.iloc[i]).strftime("%Y-%m-%d %H:%M")) for i in ticks], rotation=30, ha="right")
     # Matplotlib does not reliably include candle patches in autoscaling.
     # Fix both axes from all drawn candle and channel values, with room for edge bars.
-    price_values = [frame.low.to_numpy(dtype=float), frame.high.to_numpy(dtype=float), *plotted_upper, *plotted_lower, *snapshot_prices]
+    price_values = [frame.low.to_numpy(dtype=float), frame.high.to_numpy(dtype=float),
+                    np.asarray(trade_prices, dtype=float), *plotted_upper, *plotted_lower, *snapshot_prices]
     if not pivots.empty:
         price_values.append(pivots.price.to_numpy(dtype=float))
     visible_prices = np.concatenate(price_values)
@@ -664,6 +742,12 @@ def create_chart(cfg: dict, candles: pd.DataFrame | None = None) -> dict:
                "signal_statistics": signal_stats, "signal_comparison": comparison,
                "signal_markers": markers,
                "filter_comparison": [row for row in filter_report if row["health_state"] == "ALL"],
+               "trade_backtest": {"enabled": trade_result["enabled"],
+                                  "comparison": json.loads(trade_result["comparison"].to_json(orient="records")) if trade_result["enabled"] else [],
+                                  "files": trade_result.get("files")},
+               "holding_research": {"enabled": holding_result["enabled"],
+                                    "comparison": holding_result.get("comparison", []),
+                                    "directory": holding_result.get("directory")},
                "chart_png": str(chart_path)}
     (out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     (out / "config_used.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")

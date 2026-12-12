@@ -305,7 +305,7 @@ def cmd_compound(cfg: dict, instrument: str, months: int = 6, selected_model: st
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="OKX neutral-grid historical backtester")
-    parser.add_argument("command", nargs="?", choices=["download", "run", "study", "monthly", "compound", "chart", "compare", "discover", "serve", "test"], default="run")
+    parser.add_argument("command", nargs="?", choices=["download", "run", "study", "monthly", "compound", "chart", "trade-backtest", "holding-study", "risk-study", "compare", "discover", "serve", "test"], default="run")
     parser.add_argument("--config")
     parser.add_argument("--discovery-mode", choices=["one_at_a_time", "combinations", "matrix"], default="one_at_a_time")
     parser.add_argument("--discovery-factors", nargs="+", choices=[
@@ -364,7 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "test":
         import pytest
         return int(pytest.main(["-q", "tests"]))
-    if args.command in ("chart", "compare", "discover", "serve"):
+    if args.command in ("chart", "trade-backtest", "holding-study", "risk-study", "compare", "discover", "serve"):
         from .charting import create_chart, load_chart_config, validate_chart_config
         cfg = load_chart_config(args.config or "configs/chart.yaml")
         for field, value in (("instrument", args.instrument), ("timeframe", args.timeframe), ("start_date", args.start_date), ("end_date", args.end_date)):
@@ -390,9 +390,43 @@ def main(argv: list[str] | None = None) -> int:
             cfg["channel"]["view_mode"] = args.channel_view
         if args.max_breakout_pending_bars is not None:
             cfg["channel"]["max_breakout_pending_bars"] = args.max_breakout_pending_bars
+        if args.command == "holding-study":
+            cfg["trade_backtest"]["backtest_enabled"] = True
+            cfg["trade_backtest"]["holding_study_enabled"] = True
+        if args.command == "risk-study":
+            cfg["trade_backtest"].update(backtest_enabled=True, max_holding_bars=72,
+                                         leverage=3.0, position_sizing_mode="FIXED_RISK",
+                                         holding_study_enabled=False)
         validate_chart_config(cfg)
-        if args.command == "chart":
-            print(json.dumps(create_chart(cfg), indent=2, ensure_ascii=False))
+        if args.command in ("chart", "trade-backtest", "holding-study", "risk-study"):
+            result = create_chart(cfg)
+            if args.command == "chart":
+                print(json.dumps(result, indent=2, ensure_ascii=False))
+            elif args.command == "holding-study":
+                print(json.dumps(result["holding_research"], indent=2, ensure_ascii=False))
+            elif args.command == "risk-study":
+                import yaml
+                from .risk_research import run_risk_research
+                folder = Path(result["chart_png"]).parent
+                actual = yaml.safe_load((folder / "trade_backtest" / "backtest_config.yaml").read_text(encoding="utf-8"))
+                candles = pd.read_csv(result["data_csv"], parse_dates=["timestamp"])
+                signals = json.loads(Path(result["signals_json"]).read_text(encoding="utf-8"))
+                funding = (pd.read_csv(actual["funding_csv"], parse_dates=["timestamp"])
+                           if actual["enable_funding"] and actual.get("funding_csv") else None)
+                research = run_risk_research(candles, signals, actual, funding=funding,
+                                             spec=actual.get("instrument_spec"),
+                                             calculation_end=result["used_candles"],
+                                             output=folder / "risk_research")
+                if actual["risk_per_trade"] == 0.01:
+                    previous = json.loads((folder / "trade_backtest" / "opposite_zone" / "trades.json")
+                                          .read_text(encoding="utf-8"))
+                    if previous != research["runs"]["1%"]["trades"]:
+                        raise RuntimeError("1% risk study differs from the original 72-bar backtest")
+                print(json.dumps({"comparison": research["comparison"],
+                                  "directory": research["directory"]}, indent=2, ensure_ascii=False))
+            else:
+                print(json.dumps({"backtest": result["trade_backtest"], "chart_png": result["chart_png"]},
+                                 indent=2, ensure_ascii=False))
         elif args.command == "discover":
             from .charting import download_chart_data
             from .channel_discovery import research_channels

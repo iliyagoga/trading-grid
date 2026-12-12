@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -29,6 +30,8 @@ def test_slider_recalculates_from_prefix_and_extends_channel(tmp_path):
     assert page.text.count('id="selected-chart"') == 1
     assert 'id="build-slider"' in page.text
     assert 'id="forecast-table"' in page.text
+    assert 'name="trade_backtest_enabled"' in page.text
+    assert 'id="trade-results"' in page.text
     assert 'name="weight_decay"' in page.text
     assert 'name="evaluation_horizon"' in page.text
     assert 'name="depth"' not in page.text
@@ -50,6 +53,10 @@ def test_slider_recalculates_from_prefix_and_extends_channel(tmp_path):
     assert result["depth"] == 1
     assert result["stability_anchor_count"] == 30
     assert len(result["evaluation"]) == 5
+    assert result["trade_backtest"]["enabled"]
+    for mode in ("risk_reward", "channel_width", "opposite_zone"):
+        trades = pd.read_csv(Path(result["chart_png"]).parent / "trade_backtest" / mode / "trades.csv")
+        assert trades.empty or trades.entry_index.max() < 12
     assert result["evaluation"][0]["horizon"] == 12
     pivots = pd.read_csv(result["pivot_csv"])
     history = pd.read_csv(result["channel_csv"])
@@ -60,3 +67,13 @@ def test_slider_recalculates_from_prefix_and_extends_channel(tmp_path):
     assert len(history) == 16
     assert history.loc[15, "k_high"] == pytest.approx(history.loc[11, "k_high"])
     assert history.loc[15, "k_low"] == pytest.approx(history.loc[11, "k_low"])
+    holding = client.post("/recalculate", json={**values, "trade_holding_study_enabled": "true"})
+    assert holding.status_code == 200
+    assert holding.json["holding_research"]["enabled"]
+    assert len(holding.json["holding_research"]["comparison"]) == 5
+    assert Path(holding.json["chart_png"]).parent.joinpath(
+        "holding_research", "holding_period_comparison.csv").exists()
+    holding_page = client.post("/", data={**values, "trade_holding_study_enabled": "true",
+                                           "action": "calculate"})
+    assert holding_page.status_code == 200
+    assert 'id="holding-results"' in holding_page.text
